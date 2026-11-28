@@ -195,7 +195,11 @@
 
 - `shortforms.like_count` / `comment_count`는 `shortform_likes` / `shortform_comments`의 insert/delete 트리거(`bump_shortform_like_count`, `bump_shortform_comment_count`, security definer)가 갱신한다.
 - `ready` 상태는 `video_path`와 `published_at`이 있어야 한다(`shortforms_ready_check`).
-- 피드 인덱스: `shortforms_feed_idx` (`published_at desc, id desc`, `status='ready'` 부분 인덱스). 차단한 사용자의 글 제외는 피드 함수에서 처리한다.
+- 피드 인덱스: `shortforms_feed_idx` (`published_at desc, id desc`, `status='ready'` 부분 인덱스). 차단한 사용자의 글 제외는 `has_block_with` 기반 RLS와 `get_teachtok_feed`에서 처리한다.
+
+- 차단 (`20261202100000_add_teachtok_feed_and_blocking.sql`): `has_block_with(other)`(security definer)가 내가 차단했거나 나를 차단한 관계를 판정한다. `shortforms`·`shortform_comments` select 정책이 이를 써서 상대방의 영상·댓글을 숨기고(본인 행은 제외), 차단한 사용자의 영상에는 댓글을 달 수 없다. `user_blocks` insert 시 트리거(`remove_follows_on_block`)가 양방향 `follows`를 지운다.
+- 신고: `content_reports`는 (신고자, 대상) 중복 시 `23505`가 난다. 앱은 이미 신고한 것으로 보고 성공 처리한다.
+- `get_teachtok_feed(p_tab, p_limit, p_offset)`: 피드 한 페이지(security invoker라 RLS·차단 필터 적용). `p_tab`은 `recommended`(최신) / `popular`(좋아요순) / `school`(같은 학교) / `following`. 한 번에 최대 30개. `feed` Edge Function이 호출한다.
 
 ### `public_profiles` (뷰)
 
