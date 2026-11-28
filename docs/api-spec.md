@@ -17,6 +17,7 @@
 | 함수 | 상태 |
 | --- | --- |
 | `schools` | 구현됨 |
+| `feed` | 구현됨 (티치톡 피드) |
 | `materials` | 구현됨 |
 | `sessions` | 미구현 (501) |
 | `shorts` | 미구현 (501) |
@@ -93,6 +94,59 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 ### 비고
 
 - 학교를 목록에서 못 찾으면 앱은 `school_name`만 직접 입력하고 `school_code` / `school_kind`는 null로 저장한다.
+
+---
+
+## `feed` — 티치톡 피드
+
+티치톡 피드 한 페이지를 돌려준다. 영상은 비공개 버킷(`shortforms`)에 있어 1시간짜리 서명 URL로 내려준다.
+차단한 사용자(또는 나를 차단한 사용자)의 영상은 제외된다.
+
+### 요청
+
+`GET /feed?tab=<tab>&limit=<n>&offset=<n>` (로그인 필요)
+
+| 파라미터 | 기본값 | 설명 |
+| --- | --- | --- |
+| `tab` | `recommended` | `recommended`(최신) / `popular`(좋아요순) / `school`(같은 학교) / `following` |
+| `limit` | 10 | 1~30 |
+| `offset` | 0 | 0~10000 |
+
+### 응답 `200`
+
+```json
+{
+  "items": [
+    {
+      "id": "uuid",
+      "title": "string",
+      "video_url": "https://... | null",
+      "thumbnail_url": "https://... | null",
+      "duration_sec": 45,
+      "ai_generated": true,
+      "subject_name": "생명과학Ⅰ",
+      "unit_name": "string | null",
+      "ai_student": "chorongi | null",
+      "author": { "id": "uuid", "nickname": "string", "avatar": "string" },
+      "like_count": 0,
+      "comment_count": 0,
+      "viewer": { "liked": false, "saved": false, "following": false },
+      "published_at": "ISO-8601"
+    }
+  ],
+  "next_offset": 10
+}
+```
+
+`next_offset`이 `null`이면 마지막 페이지다.
+
+### 에러
+
+| status | code | 상황 |
+| --- | --- | --- |
+| 400 | `invalid_request` | 알 수 없는 `tab`, 잘못된 `limit`/`offset` |
+| 401 | `unauthorized` | 로그인 필요 |
+| 405 | `method_not_allowed` | GET이 아님 |
 
 ---
 

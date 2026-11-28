@@ -27,6 +27,9 @@ verify_jwt = true
 [functions.schools]
 verify_jwt = true
 
+[functions.feed]
+verify_jwt = true
+
 # Called by Creatomate, not by a signed-in user.
 [functions.creatomate-webhook]
 verify_jwt = false
