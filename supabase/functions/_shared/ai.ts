@@ -40,11 +40,18 @@ export interface TranscribeResult {
   text: string;
 }
 
-/** A file to read with a vision model (scanned PDF or photo of notes). */
+/**
+ * A study material for the model to read. Nothing is parsed inside the Edge Function
+ * (its CPU budget is ~2s): PDFs are uploaded to OpenAI Files, images are passed by URL.
+ */
 export interface OcrInput {
-  bytes: Uint8Array;
+  file: Blob;
   mimeType: "application/pdf" | "image/png" | "image/jpeg";
   fileName: string;
+  /** Short-lived URL of the same file (used for images). */
+  url?: string;
+  /** Only these pages, when the user wrote a range in the material note. */
+  pageRange?: { from: number; to: number } | null;
 }
 
 export interface OcrPage {
@@ -59,7 +66,7 @@ export interface AiProvider {
   transcribe(audio: Blob, options?: TranscribeOptions): Promise<TranscribeResult>;
   /** Text embeddings for pgvector, same order as `texts`. */
   embed(texts: string[]): Promise<number[][]>;
-  /** Reads text from an image or a PDF without a text layer. */
+  /** Reads the text of a PDF or an image (done by the model, not in the Edge Function). */
   ocr(input: OcrInput): Promise<OcrPage[]>;
 }
 
@@ -98,15 +105,6 @@ async function openai(path: string, init: RequestInit, timeoutMs: number): Promi
   return res;
 }
 
-function toBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const step = 0x8000;
-  for (let i = 0; i < bytes.length; i += step) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + step));
-  }
-  return btoa(binary);
-}
-
 async function chatJson<T>(messages: unknown[], options: ChatJsonOptions = {}): Promise<T> {
   const res = await openai(
     "/chat/completions",
@@ -134,6 +132,8 @@ async function chatJson<T>(messages: unknown[], options: ChatJsonOptions = {}): 
 }
 
 const EMBED_BATCH = 64;
+/** Keeps the transcript inside one response (max_tokens) when no page range is given. */
+const OCR_MAX_PAGES = 30;
 
 export const ai: AiProvider = {
   chatJson: (messages, options) => chatJson(messages, options),
@@ -171,25 +171,47 @@ export const ai: AiProvider = {
   },
 
   async ocr(input) {
-    const dataUrl = `data:${input.mimeType};base64,${toBase64(input.bytes)}`;
-    const filePart = input.mimeType === "application/pdf"
-      ? { type: "file", file: { filename: input.fileName, file_data: dataUrl } }
-      : { type: "image_url", image_url: { url: dataUrl } };
-    const result = await chatJson<{ pages?: { page?: number; text?: string }[] }>(
-      [
-        {
-          role: "system",
-          content:
-            "You transcribe study material. Copy every readable word exactly as written (Korean and English), " +
-            "keep headings and list structure as plain text lines, and describe tables row by row. " +
-            'Do not summarize. Answer as JSON: {"pages":[{"page":1,"text":"..."}]}',
-        },
-        { role: "user", content: [filePart, { type: "text", text: "Transcribe this material page by page." }] },
-      ],
-      { temperature: 0, maxTokens: 16_000, timeoutMs: 120_000 },
-    );
-    return (result.pages ?? [])
-      .map((p, i) => ({ page: Number(p.page) || i + 1, text: String(p.text ?? "").trim() }))
-      .filter((p) => p.text.length > 0);
+    let filePart: unknown;
+    let uploadedId: string | null = null;
+    if (input.mimeType === "application/pdf") {
+      const form = new FormData();
+      form.append("purpose", "user_data");
+      form.append("file", input.file, input.fileName.endsWith(".pdf") ? input.fileName : `${input.fileName}.pdf`);
+      const up = await openai("/files", { method: "POST", body: form }, 60_000);
+      uploadedId = String((await up.json()).id ?? "");
+      if (!uploadedId) throw new AppError(502, "ai_error", "AI is unavailable");
+      filePart = { type: "file", file: { file_id: uploadedId } };
+    } else {
+      if (!input.url) throw new AppError(500, "internal_error", "Image URL is required");
+      filePart = { type: "image_url", image_url: { url: input.url } };
+    }
+
+    const range = input.pageRange
+      ? ` Only pages ${input.pageRange.from} to ${input.pageRange.to} (skip all other pages).`
+      : ` If the file is long, stop after page ${OCR_MAX_PAGES}.`;
+    try {
+      const result = await chatJson<{ pages?: { page?: number; text?: string }[] }>(
+        [
+          {
+            role: "system",
+            content:
+              "You transcribe study material for a tutoring app. Copy every readable word exactly as written " +
+              "(Korean and English), keep headings and list items as separate lines, and describe tables row by row " +
+              "and diagrams in one short sentence. Do not summarize. Use the real page numbers of the file. " +
+              'Answer as JSON: {"pages":[{"page":1,"text":"..."}]}',
+          },
+          { role: "user", content: [filePart, { type: "text", text: `Transcribe this material page by page.${range}` }] },
+        ],
+        { temperature: 0, maxTokens: 16_000, timeoutMs: 120_000 },
+      );
+      return (result.pages ?? [])
+        .map((p, i) => ({ page: Number(p.page) || i + 1, text: String(p.text ?? "").trim() }))
+        .filter((p) => p.text.length > 0);
+    } finally {
+      if (uploadedId) {
+        // Best effort: the file is not needed after reading.
+        openai(`/files/${uploadedId}`, { method: "DELETE" }, 10_000).catch(() => {});
+      }
+    }
   },
 };

@@ -178,13 +178,13 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 ```
 
 - `202`: `pending`/`failed` 자료를 `processing`으로 바꾸고 백그라운드에서 처리한다. 응답은 바로 온다.
-- `200` + `started: false`: 처리할 자료가 없다(이미 `processing`/`done`).
+- `200` + `started: false`: 처리할 자료가 없다(이미 `processing`/`done`). 업로드 후 5분이 지나도 `processing`인 자료는 멈춘 것으로 보고 다시 처리한다.
 - 진행 상황은 앱이 `lesson_materials.processing_status`를 직접 조회한다(RLS). 완료 `done`, 실패 `failed`(+`processing_error`).
 
 ### 처리 순서
 
 1. Storage `lesson-materials`에서 파일을 읽는다.
-2. PDF는 텍스트 레이어를 읽는다. 글자가 200자 미만이면(스캔본) 또는 이미지면 비전 모델로 OCR한다. OCR은 파일당 20MB까지.
+2. 함수 안에서는 파일을 파싱하지 않는다(Edge Function CPU 제한). PDF는 OpenAI Files(`purpose=user_data`)로 올려 모델이 쪽별로 옮겨 적고, 이미지는 서명 URL로 넘긴다. 파일당 32MB까지, 쪽 범위가 없으면 앞 30쪽까지. 읽은 뒤 OpenAI 파일은 지운다.
 3. `note`에 쪽 범위가 있으면("105P ~ 118P", "3~5쪽", "p.10-20") 그 쪽만 남긴다. 범위에 맞는 쪽이 없으면 전체를 쓴다.
 4. 쪽을 넘지 않게 약 800자 단위로 나누고(자료당 최대 300개) 임베딩(`text-embedding-3-small`, 1536차원)과 함께 `material_chunks`에 저장한다. 재시도 시 기존 조각은 지운다.
 5. 수업의 모든 조각에서 핵심 개념(최대 12개)을 뽑아 `material_concepts`를 다시 만든다.
@@ -204,7 +204,7 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 | `processing_error` | 상황 |
 | --- | --- |
 | `Could not read the uploaded file` | Storage에서 파일을 못 읽음 |
-| `Scanned files over 20MB cannot be read. Upload a text PDF` | 텍스트 레이어 없는 20MB 초과 파일 |
+| `Files over 32MB cannot be read. Split the PDF or set a page range` | 32MB 초과 파일 |
 | `No readable text in this file` | 글자를 하나도 못 뽑음 |
 | `AI is unavailable` | OpenAI 오류·시간 초과 |
 | `Processing failed` | 그 밖의 오류 |
