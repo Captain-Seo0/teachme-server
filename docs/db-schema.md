@@ -149,7 +149,7 @@
 | `file_path` | text | not null, `{user_id}/{lesson_id}/` 로 시작해야 함 (`lesson_materials_file_path_check`) | Storage 경로 |
 | `file_name` | text | not null, 1~255자 | 원본 파일명 |
 | `mime_type` | text | not null, `application/pdf` / `image/png` / `image/jpeg` | |
-| `size_bytes` | bigint | not null, 1 ~ 20,971,520 (20MB) | 파일 크기 |
+| `size_bytes` | bigint | not null, 1 ~ 52,428,800 (50MB) | 파일 크기 |
 | `note` | text | null 허용, 최대 200자 | 자료마다 쓰는 범위 메모 (예: "자료구조 PPT 105P ~ 118P") |
 | `processing_status` | `material_status` | not null, default `pending` | 처리 상태 |
 | `created_at` | timestamptz | not null, default `now()` | |
@@ -203,7 +203,7 @@
 | --- | --- |
 | 공개 여부 | **private** (서명 URL 또는 정책을 통과한 접근만 가능) |
 | 경로 규칙 | `{user_id}/{lesson_id}/{파일명}` |
-| 파일 크기 | 파일당 최대 20MB |
+| 파일 크기 | 파일당 최대 50MB |
 | MIME 타입 | `application/pdf`, `image/png`, `image/jpeg` |
 
 `storage.objects` RLS (대상 role: `authenticated`, 조건: 첫 폴더 이름 = `auth.uid()`)
