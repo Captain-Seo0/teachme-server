@@ -4,7 +4,7 @@ import { deepStrictEqual as assertEquals } from "node:assert";
 
 import { ai } from "../ai.ts";
 import { normalizeReport, understandingFrom } from "./report.ts";
-import { generateStudentTurn, type StudentTurnInput } from "./student.ts";
+import { generateStudentNudge, generateStudentTurn, type StudentTurnInput } from "./student.ts";
 
 const base: StudentTurnInput = {
   student: "kkanjogi",
@@ -79,4 +79,32 @@ Deno.test("normalizeReport drops invalid items and fills every question", () => 
 Deno.test("normalizeReport clamps the model's understanding when there are no concepts", () => {
   assertEquals(normalizeReport({ understanding: 140 }, []).understanding, 100);
   assertEquals(normalizeReport({}, []).understanding, 0);
+});
+
+Deno.test("student turn: the prompt forbids listening after a long explanation", async () => {
+  let system = "";
+  ai.chatJson = <T>(messages: { content: unknown }[]) => {
+    system = String(messages[0].content);
+    return Promise.resolve({ action: "question", line: "왜요?" } as T);
+  };
+  await generateStudentTurn({ ...base, turnsSinceStudent: 1 });
+  assertEquals(system.includes("listening 을 고르지 말고"), false);
+  await generateStudentTurn({ ...base, turnsSinceStudent: 2 });
+  assertEquals(system.includes("listening 을 고르지 말고"), true);
+});
+
+Deno.test("student nudge: falls back to a fixed line and picks the task by reason", async () => {
+  let system = "";
+  ai.chatJson = <T>(messages: { content: unknown }[]) => {
+    system = String(messages[0].content);
+    return Promise.resolve({ line: "" } as T);
+  };
+  const input = { student: "kkanjogi" as const, subjectName: "생명과학I", concepts: [], evidence: [], history: [], askedQuestions: [] };
+  const opening = await generateStudentNudge({ ...input, reason: "opening", pendingQuestion: null });
+  assertEquals(opening.line, "선생님! 오늘은 생명과학I 뭐 배워요?");
+  assertEquals(system.includes("수업이 막 시작됐다"), true);
+  await generateStudentNudge({ ...input, reason: "silence", pendingQuestion: "반례는요?" });
+  assertEquals(system.includes("반례는요?"), true);
+  const silence = await generateStudentNudge({ ...input, reason: "silence", pendingQuestion: null });
+  assertEquals(silence.line, "선생님, 그다음은요?");
 });

@@ -4,6 +4,7 @@
 // POST /sessions/turn    multipart(audio, lesson_id, start_sec, end_sec) | JSON { lesson_id, text, start_sec, end_sec }
 //                                                              → AI student reaction
 // POST /sessions/hint    { lesson_id, question_id? }            → hint text
+// POST /sessions/nudge   { lesson_id, reason: opening|silence } → the student speaks first
 // POST /sessions/end     { lesson_id, duration_sec, memo? }     → saves, starts the report job (202)
 // POST /sessions/report  { lesson_id }                          → report status / report
 //
@@ -14,6 +15,7 @@ import { AppError, jsonResponse, withErrorHandling } from "../_shared/errors.ts"
 import { FALLBACK_HINT, generateHint } from "../_shared/prompts/hint.ts";
 
 import { loadLesson, PLANNED_QUESTIONS, readJson, requireLessonId, searchEvidence } from "./context.ts";
+import { handleNudge } from "./nudge.ts";
 import { handleEnd, handleReport } from "./report.ts";
 import { handleTurn } from "./turn.ts";
 
@@ -98,6 +100,7 @@ const ROUTES: Record<string, (req: Request) => Promise<Response>> = {
   start: handleStart,
   turn: handleTurn,
   hint: handleHint,
+  nudge: handleNudge,
   end: handleEnd,
   report: handleReport,
 };
@@ -106,6 +109,6 @@ Deno.serve(withErrorHandling((req) => {
   if (req.method !== "POST") throw new AppError(405, "method_not_allowed", "Use POST");
   const action = new URL(req.url).pathname.split("/").filter(Boolean).pop() ?? "";
   const route = ROUTES[action];
-  if (!route) throw new AppError(404, "unknown_route", "Use /sessions/{start|turn|hint|end|report}");
+  if (!route) throw new AppError(404, "unknown_route", "Use /sessions/{start|turn|hint|nudge|end|report}");
   return route(req);
 }));

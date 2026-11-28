@@ -221,6 +221,7 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 | `/sessions/start` | READY 카운트다운 끝 | 수업을 `live`로, 시작 시각 기록 |
 | `/sessions/turn` | 사용자가 설명을 한 덩어리 마칠 때마다 | STT → 교재 검색 → AI 학생 반응 |
 | `/sessions/hint` | 힌트 버튼 | 설명 방향 힌트, 힌트 사용 기록 |
+| `/sessions/nudge` | 수업 시작 직후 · 사용자가 한참 조용할 때 | AI 학생이 먼저 질문 |
 | `/sessions/end` | 종료 팝업 "끝내기" | 수업 저장, 리포트 생성 시작 (비동기) |
 | `/sessions/report` | 수업 종료 화면에서 반복 조회 | 리포트 상태, 완료되면 리포트 |
 
@@ -283,6 +284,21 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 - `**굵게**` 표시가 들어 있다. 앱이 굵은 글씨로 그린다.
 - AI가 실패해도 기본 힌트를 돌려준다(에러로 수업을 막지 않음).
 - `lessons.used_hint`, `lesson_questions.hint_used`를 `true`로 바꾼다.
+
+### `POST /sessions/nudge`
+
+AI 학생이 먼저 말을 건다. 앱이 호출 시점을 정한다(카운트다운 직후 1번, 마이크가 켜진 채 20초 넘게 말이 없을 때).
+
+```json
+{ "lesson_id": "uuid", "reason": "opening" }
+```
+
+| `reason` | 동작 |
+| --- | --- |
+| `opening` | 아직 질문이 하나도 없을 때만, 교재의 기본 개념으로 첫 질문을 만든다. 이미 질문이 있으면 `listening` |
+| `silence` | 답 안 한 질문이 있으면 그 질문을 더 쉽게 다시 묻는다(같은 질문 행, 개수 안 늘어남). 없으면 새 질문 |
+
+응답 `200`: `/sessions/turn`과 같은 `event` (`question` 또는 `listening`). 질문이 12개면 `listening`.
 
 ### `POST /sessions/end`
 
@@ -349,12 +365,12 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 | 400 | `invalid_request` | 본문 형식 오류 |
 | 400 | `invalid_lesson_id` | `lesson_id`가 uuid가 아님 |
 | 401 | — | 로그인하지 않음 |
-| 404 | `unknown_route` | `/sessions/{start,turn,hint,end,report}` 외 경로 |
+| 404 | `unknown_route` | `/sessions/{start,turn,hint,nudge,end,report}` 외 경로 |
 | 404 | `lesson_not_found` | 없는 수업이거나 다른 사용자의 수업 |
 | 404 | `report_not_found` | `/report`를 `/end` 전에 호출 |
 | 405 | `method_not_allowed` | POST 외 메서드 |
 | 409 | `student_not_selected` | 수업에 `ai_student`가 없음 |
-| 409 | `lesson_not_live` | `/turn`을 `live`가 아닌 수업에 호출 |
+| 409 | `lesson_not_live` | `/turn`, `/nudge`를 `live`가 아닌 수업에 호출 |
 | 409 | `lesson_ended` | 끝난 수업을 `/start` |
 | 413 | `audio_too_large` | 음성 25MB 초과 |
 | 502 | `ai_error` / `ai_timeout` / `ai_rate_limited` / `ai_bad_response` | OpenAI 오류 |

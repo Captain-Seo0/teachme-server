@@ -42,7 +42,12 @@ export interface StudentTurnInput {
   pendingQuestion: string | null;
   askedCount: number;
   plannedCount: number;
+  /** Teacher chunks in a row without a student reaction (including this one). */
+  turnsSinceStudent?: number;
 }
+
+/** After this many explanation chunks without a reaction, the student must react. */
+export const MUST_REACT_AFTER = 2;
 
 export interface StudentTurn {
   action: "question" | "understood" | "listening";
@@ -53,6 +58,7 @@ export interface StudentTurn {
 export async function generateStudentTurn(input: StudentTurnInput): Promise<StudentTurn> {
   const s = STUDENTS[input.student];
   const canAsk = input.askedCount < input.plannedCount;
+  const mustReact = (input.turnsSinceStudent ?? 0) >= MUST_REACT_AFTER;
   const evidence = input.evidence.length
     ? input.evidence.map((e) => `[p.${e.page}] ${e.content}`).join("\n")
     : "(등록된 교재 근거 없음)";
@@ -70,7 +76,11 @@ ${ROLE_RULES}
 - "listening": 설명이 아직 이어지는 중이거나 물어볼 게 없다. line 은 빈 문자열.
 - "understood": 대기 중인 내 질문이 방금 설명으로 충분히 풀렸다. line 에 짧은 리액션 (예: "아하! 그래서 그렇구나").
 - "question": 설명에 빈틈, 모호함, 오개념, 인과관계 누락이 있다. line 에 질문.${canAsk ? "" : " (질문 수를 다 써서 지금은 question 금지)"}
-이미 한 질문은 반복하지 않는다.
+이미 한 질문은 반복하지 않는다.${
+          mustReact
+            ? `\n지금은 선생님이 한참 설명만 했다. 이번에는 listening 을 고르지 말고 ${input.pendingQuestion ? "understood 또는 " : ""}${canAsk ? "question" : "understood"} 중 하나를 고른다.`
+            : ""
+        }
 JSON 으로만 답: {"action":"question|understood|listening","line":"","concept":"질문이 겨냥한 개념명 또는 빈 문자열"}`,
       },
       {
@@ -98,6 +108,73 @@ ${input.history.map((h) => `${h.speaker === "teacher" ? "선생님" : s.name}: $
   return {
     action,
     line: action === "understood" && !line ? "아하! 이해했어요" : line,
+    concept: result.concept ? String(result.concept).trim().slice(0, 100) || null : null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The student speaks first: at the start of the lesson, or after a long silence.
+// ---------------------------------------------------------------------------
+
+export type NudgeReason = "opening" | "silence";
+
+export interface StudentNudgeInput {
+  student: AiStudent;
+  subjectName: string;
+  reason: NudgeReason;
+  concepts: string[];
+  evidence: { page: number; content: string }[];
+  history: { speaker: "teacher" | "student"; text: string }[];
+  /** Still unanswered: on silence the student asks it again, more simply. */
+  pendingQuestion: string | null;
+  askedQuestions: string[];
+}
+
+export async function generateStudentNudge(input: StudentNudgeInput): Promise<{ line: string; concept: string | null }> {
+  const s = STUDENTS[input.student];
+  const evidence = input.evidence.length
+    ? input.evidence.map((e) => `[p.${e.page}] ${e.content}`).join("\n")
+    : "(등록된 교재 근거 없음)";
+
+  const task = input.reason === "opening"
+    ? `수업이 막 시작됐다. 선생님께 반갑게 한마디 하면서 오늘 배울 내용의 가장 기본이 되는 개념 하나를 먼저 물어본다. 예: "선생님! 오늘 ○○ 배우는 거죠? ○○가 정확히 뭐예요?"`
+    : input.pendingQuestion
+    ? `선생님이 한참 말이 없다. 아까 한 질문("${input.pendingQuestion}")을 더 쉽게 바꿔서 다시 물어보거나, 어디서부터 설명하면 좋을지 힌트가 되는 작은 질문으로 쪼개서 묻는다.`
+    : `선생님이 한참 말이 없다. 지금까지 대화에서 아직 다루지 않은 개념 하나를 골라 다음 내용을 물어본다. 예: "선생님, 그다음은요? ○○는 어떻게 돼요?"`;
+
+  const result = await ai.chatJson<{ line?: string; concept?: string }>(
+    [
+      {
+        role: "system",
+        content: `너는 공부 앱 "티치미"의 AI 학생 "${s.name}"이다. 사용자가 선생님이다.
+성격: ${s.persona}
+말투와 질문 방식: ${s.style}
+${ROLE_RULES}
+
+${task}
+이미 한 질문은 반복하지 않는다.
+JSON 으로만 답: {"line":"학생 대사","concept":"질문이 겨냥한 개념명"}`,
+      },
+      {
+        role: "user",
+        content: `과목: ${input.subjectName}
+핵심 개념: ${input.concepts.join(", ") || "-"}
+[교재 근거]
+${evidence}
+
+[최근 대화]
+${input.history.map((h) => `${h.speaker === "teacher" ? "선생님" : s.name}: ${h.text}`).join("\n") || "(아직 없음)"}
+
+이미 한 질문:
+${input.askedQuestions.map((q) => `- ${q}`).join("\n") || "(없음)"}`,
+      },
+    ],
+    { temperature: 0.8, maxTokens: 200, timeoutMs: 12_000 },
+  );
+
+  const line = String(result.line ?? "").trim().slice(0, 300);
+  return {
+    line: line || (input.reason === "opening" ? `선생님! 오늘은 ${input.subjectName} 뭐 배워요?` : "선생님, 그다음은요?"),
     concept: result.concept ? String(result.concept).trim().slice(0, 100) || null : null,
   };
 }

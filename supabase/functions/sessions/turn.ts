@@ -135,6 +135,10 @@ export async function handleTurn(req: Request): Promise<Response> {
       .then(({ count }) => count ?? 0),
   ]);
 
+  // Teacher chunks since the student last spoke (history is oldest → newest and includes this one).
+  let turnsSinceStudent = 0;
+  for (let i = history.length - 1; i >= 0 && history[i].speaker === "teacher"; i--) turnsSinceStudent++;
+
   const turn = await generateStudentTurn({
     student: lesson.ai_student,
     subjectName: lesson.subject_name,
@@ -144,6 +148,7 @@ export async function handleTurn(req: Request): Promise<Response> {
     pendingQuestion: pending?.text ?? null,
     askedCount: asked,
     plannedCount: PLANNED_QUESTIONS,
+    turnsSinceStudent,
   });
 
   if (turn.action === "understood") {
