@@ -1,11 +1,16 @@
 -- Raise the lesson material size limit from 20MB to 50MB.
 -- Textbook PDFs often exceed 20MB.
 --
--- ROLLBACK (run manually, in this order):
---   -- 1. Rows larger than 20MB would violate the old constraint. Check first:
+-- The project-wide Storage "Upload file size limit" is already 50MB, so the
+-- bucket limit below is the effective cap.
+--
+-- ROLLBACK (restores the 20MB limit; run manually, in this order):
+--   -- NOTE: the add constraint step FAILS if any lesson_materials row is
+--   -- already larger than 20MB (20971520 bytes). Check first:
 --   --      select id, file_name, size_bytes from public.lesson_materials
 --   --      where size_bytes > 20971520;
---   --    Delete or fix those rows (and their files via the Storage API) before continuing.
+--   --    Delete those rows (and their files via the Storage API) before continuing.
+--   --    Files already in the bucket are not re-checked by the bucket limit.
 --   alter table public.lesson_materials
 --     drop constraint lesson_materials_size_bytes_check;
 --   alter table public.lesson_materials
