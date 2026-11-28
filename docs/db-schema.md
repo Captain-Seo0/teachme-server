@@ -34,6 +34,18 @@
 | `repeat_exam_taker` | N수생 |
 | `general` | 일반인 |
 
+### `lesson_status` (수업 상태)
+
+| 값 | 의미 |
+| --- | --- |
+| `setup` | 수업 준비 중 (과목·자료·AI 학생 선택). 기본값 |
+| `live` | 가르치기 진행 중 |
+| `ended` | 종료 |
+
+### `material_status` (수업 자료 처리 상태)
+
+`pending` · `processing` · `done` · `failed` (비동기 job 규약과 동일)
+
 ## 테이블
 
 ### `profiles`
@@ -95,6 +107,72 @@
 
 다른 사용자의 프로필 공개 조회는 티치톡 단계에서 별도 마이그레이션으로 추가한다.
 
+### `subjects`
+
+과목 검색용 고정 목록. 마이그레이션 시드로만 채운다(교육과정 과목 + 대학 전공 기초 약 50개).
+
+| 컬럼 | 타입 | 제약 | 설명 |
+| --- | --- | --- | --- |
+| `id` | uuid | PK, default `gen_random_uuid()` | |
+| `name` | text | not null, unique, 1~50자, 앞뒤 공백 불가 (`subjects_name_check`) | 과목명 |
+| `created_at` | timestamptz | not null, default `now()` | |
+
+**RLS**: `authenticated` 전체 select 허용. insert/update/delete 정책 없음 → 차단.
+
+### `lessons`
+
+수업 1건. 과목은 목록에 없는 직접 입력도 허용하므로 `subject_name`은 자유 텍스트이며 `subjects`와 외래키로 묶지 않는다.
+
+| 컬럼 | 타입 | 제약 | 설명 |
+| --- | --- | --- | --- |
+| `id` | uuid | PK, default `gen_random_uuid()` | 수업 ID |
+| `user_id` | uuid | not null, `auth.users(id)` 참조, on delete cascade | 소유자 |
+| `subject_name` | text | not null, 1~50자, 앞뒤 공백 불가 (`lessons_subject_name_check`) | 과목명 (자유 텍스트) |
+| `ai_student` | `ai_student` | null 허용 | 선택한 AI 학생. 선택 전에는 null |
+| `status` | `lesson_status` | not null, default `setup` | 수업 상태 |
+| `created_at` | timestamptz | not null, default `now()` | |
+| `updated_at` | timestamptz | not null, default `now()` | update 트리거(`set_updated_at`)로 갱신 |
+
+**인덱스**: `lessons_user_id_created_at_idx` (`user_id`, `created_at desc`) — 내 수업 목록.
+
+**RLS** (대상 role: `authenticated`): select / insert / update / delete 모두 `user_id = auth.uid()` (insert·update는 with check도 동일).
+
+### `lesson_materials`
+
+수업 자료 파일 메타데이터. 실제 파일은 `lesson-materials` 버킷에 있다.
+
+| 컬럼 | 타입 | 제약 | 설명 |
+| --- | --- | --- | --- |
+| `id` | uuid | PK, default `gen_random_uuid()` | |
+| `lesson_id` | uuid | not null, `lessons(id)` 참조, on delete cascade | 소속 수업 |
+| `user_id` | uuid | not null, `auth.users(id)` 참조, on delete cascade | 소유자 |
+| `file_path` | text | not null, `{user_id}/{lesson_id}/` 로 시작해야 함 (`lesson_materials_file_path_check`) | Storage 경로 |
+| `file_name` | text | not null, 1~255자 | 원본 파일명 |
+| `mime_type` | text | not null, `application/pdf` / `image/png` / `image/jpeg` | |
+| `size_bytes` | bigint | not null, 1 ~ 20,971,520 (20MB) | 파일 크기 |
+| `note` | text | null 허용, 최대 200자 | 자료마다 쓰는 범위 메모 (예: "자료구조 PPT 105P ~ 118P") |
+| `processing_status` | `material_status` | not null, default `pending` | 처리 상태 |
+| `created_at` | timestamptz | not null, default `now()` | |
+
+**인덱스**: `lesson_materials_lesson_id_idx` (`lesson_id`), `lesson_materials_user_id_idx` (`user_id`).
+
+**수업당 자료 최대 5개**
+
+- 트리거 `lesson_materials_limit` (함수 `enforce_lesson_materials_limit`)가 insert 전, 그리고 `lesson_id`가 바뀌는 update 전에 해당 수업의 기존 자료 수를 센다. 이미 5개면 6번째는 거부한다.
+- 에러: SQLSTATE `23514` (`check_violation`), 메시지 `A lesson can have at most 5 materials (lesson_id: <uuid>)`.
+- 같은 수업에 동시에 insert해도 한도를 넘지 않도록 수업 단위 advisory lock으로 직렬화한다.
+
+**RLS** (대상 role: `authenticated`)
+
+| 동작 | 조건 |
+| --- | --- |
+| select | `user_id = auth.uid()` |
+| insert | `user_id = auth.uid()` **그리고** `lesson_id`의 수업 소유자가 본인 |
+| update | `user_id = auth.uid()` (바꾼 뒤에도 본인 수업이어야 함) |
+| delete | `user_id = auth.uid()` |
+
+- `processing_status`는 서버(Edge Function)가 갱신하는 값이지만, 현재 RLS는 컬럼 단위로 막지 않는다. 필요하면 이후 마이그레이션에서 제한한다.
+
 ## Storage
 
 ### `avatars` 버킷 (프로필 사진)
@@ -119,6 +197,27 @@
 - anon용 select 정책이 없으므로 Storage API로 다른 사용자의 폴더 목록(user id)을 나열할 수 없다. 파일 URL을 알면 public 버킷이라 읽을 수 있다.
 - 업로드 후 `profiles.avatar_url`에 공개 URL을 저장한다. 같은 경로를 덮어쓰면 URL이 같으므로 캐시 우회용 쿼리 문자열(`?v=`)은 앱에서 붙인다.
 
+### `lesson-materials` 버킷 (수업 자료)
+
+| 항목 | 값 |
+| --- | --- |
+| 공개 여부 | **private** (서명 URL 또는 정책을 통과한 접근만 가능) |
+| 경로 규칙 | `{user_id}/{lesson_id}/{파일명}` |
+| 파일 크기 | 파일당 최대 20MB |
+| MIME 타입 | `application/pdf`, `image/png`, `image/jpeg` |
+
+`storage.objects` RLS (대상 role: `authenticated`, 조건: 첫 폴더 이름 = `auth.uid()`)
+
+| 정책 | 동작 |
+| --- | --- |
+| `lesson_materials_storage_select_own` | 본인 폴더 조회 |
+| `lesson_materials_storage_insert_own` | 본인 폴더에 업로드 |
+| `lesson_materials_storage_update_own` | 본인 폴더 파일 수정 |
+| `lesson_materials_storage_delete_own` | 본인 폴더 파일 삭제 |
+
+- 폴더 이름(첫 번째)만 검사한다. `lesson_id` 폴더가 실제 본인 수업인지, 파일명이 규칙에 맞는지는 Storage 정책이 강제하지 않는다. 대신 `lesson_materials.file_path` 제약이 `{user_id}/{lesson_id}/` 접두사를 강제한다.
+- 업로드 후 `lesson_materials` row를 insert한다. 수업당 6번째 자료는 DB 트리거가 막지만 Storage 업로드 자체는 막지 않으므로, 앱은 업로드 전에 개수를 확인하고 insert 실패 시 올린 파일을 삭제해야 한다.
+
 ## 함수
 
 ### `is_nickname_available(p_nickname text) → boolean`
@@ -130,4 +229,8 @@
 
 ### `set_updated_at() → trigger`
 
-`updated_at`을 `now()`로 갱신하는 공용 트리거 함수. `profiles`에 연결돼 있다.
+`updated_at`을 `now()`로 갱신하는 공용 트리거 함수. `profiles`, `lessons`에 연결돼 있다.
+
+### `enforce_lesson_materials_limit() → trigger`
+
+`lesson_materials`의 수업당 5개 제한을 검사하는 트리거 함수. 자세한 동작은 `lesson_materials` 항목 참고.
