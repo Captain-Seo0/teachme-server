@@ -4,7 +4,7 @@
 --   drop trigger user_blocks_remove_follows on public.user_blocks;
 --   drop function public.remove_follows_on_block();
 --   drop function public.get_teachtok_feed(text, int, int);
---   restore the two policies below to their definitions in 20261202000000_create_shortform_tables.sql;
+--   restore the two policies below to their definitions in 20261202000100_create_shortform_tables.sql;
 --   drop function public.has_block_with(uuid);
 
 -- ---------------------------------------------------------------------------

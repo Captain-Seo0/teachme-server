@@ -308,7 +308,7 @@ AI 분석 리포트(비동기 job, 수업당 1개).
 
 **RLS**: select만 본인. 쓰기는 service role.
 
-### 티치톡 테이블 (`20261202000000_create_shortform_tables.sql`)
+### 티치톡 테이블 (`20261202000100_create_shortform_tables.sql`)
 
 | 테이블 | 핵심 컬럼 | 클라이언트 권한 (RLS) |
 |---|---|---|
