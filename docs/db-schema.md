@@ -46,6 +46,14 @@
 
 `pending` · `processing` · `done` · `failed` (비동기 job 규약과 동일)
 
+### `shortform_status` (숏폼 상태)
+
+`selecting`(하이라이트 선정·대본 작성) → `rendering`(Creatomate 렌더링) → `ready`(피드 노출) / `failed`.
+
+### `report_target` / `report_status` (신고)
+
+대상: `shortform` / `comment` / `user`. 처리 상태: `open` / `reviewed` / `dismissed`.
+
 ## 테이블
 
 ### `profiles`
@@ -105,7 +113,7 @@
 | update | `id = auth.uid()` (id 변경 불가) |
 | delete | 정책 없음 → 차단 (`auth.users` 삭제 시 cascade로만 삭제) |
 
-다른 사용자의 프로필 공개 조회는 티치톡 단계에서 별도 마이그레이션으로 추가한다.
+다른 사용자의 프로필 공개 조회는 `public_profiles` 뷰(아래 티치톡 항목)로 한다.
 
 ### `subjects`
 
@@ -173,6 +181,30 @@
 
 - `processing_status`는 서버(Edge Function)가 갱신하는 값이지만, 현재 RLS는 컬럼 단위로 막지 않는다. 필요하면 이후 마이그레이션에서 제한한다.
 
+### 티치톡 테이블 (`20261202000000_create_shortform_tables.sql`)
+
+| 테이블 | 핵심 컬럼 | 클라이언트 권한 (RLS) |
+|---|---|---|
+| `shortforms` | `lesson_id`(unique, 수업당 1개), `user_id`, `title`, `subject_name`, `unit_name`, `ai_student`, `ai_generated`, `status`, `target_duration_sec`(30~60, 기본 45), `duration_sec`, `script`, `creatomate_render_id`, `video_path`, `thumbnail_path`, `error_code`, `like_count`, `comment_count`, `published_at` | select만: `status='ready'`이거나 본인 것. insert/update/delete는 Edge Function(service role)만 |
+| `shortform_likes` | PK(`shortform_id`,`user_id`) | 본인 행 select/insert/delete. `ready` 숏폼에만 insert |
+| `shortform_saves` | PK(`shortform_id`,`user_id`) | 〃 |
+| `shortform_comments` | `shortform_id`, `user_id`, `body`(1~500자, 앞뒤 공백 불가) | 보이는 숏폼의 댓글 select, 본인 insert/delete |
+| `follows` | PK(`follower_id`,`followee_id`), 자기 자신 금지 | 관계 당사자 select, 팔로워 본인 insert/delete |
+| `user_blocks` | PK(`blocker_id`,`blocked_id`), 자기 자신 금지 | 차단한 본인만 select/insert/delete |
+| `content_reports` | `reporter_id`, `target_type`, `target_id`, `reason`(1~500자), `status`; (reporter, target) unique | insert만(본인, `open`) |
+
+- `shortforms.like_count` / `comment_count`는 `shortform_likes` / `shortform_comments`의 insert/delete 트리거(`bump_shortform_like_count`, `bump_shortform_comment_count`, security definer)가 갱신한다.
+- `ready` 상태는 `video_path`와 `published_at`이 있어야 한다(`shortforms_ready_check`).
+- 피드 인덱스: `shortforms_feed_idx` (`published_at desc, id desc`, `status='ready'` 부분 인덱스). 차단한 사용자의 글 제외는 `has_block_with` 기반 RLS와 `get_teachtok_feed`에서 처리한다.
+
+- 차단 (`20261202100000_add_teachtok_feed_and_blocking.sql`): `has_block_with(other)`(security definer)가 내가 차단했거나 나를 차단한 관계를 판정한다. `shortforms`·`shortform_comments` select 정책이 이를 써서 상대방의 영상·댓글을 숨기고(본인 행은 제외), 차단한 사용자의 영상에는 댓글을 달 수 없다. `user_blocks` insert 시 트리거(`remove_follows_on_block`)가 양방향 `follows`를 지운다.
+- 신고: `content_reports`는 (신고자, 대상) 중복 시 `23505`가 난다. 앱은 이미 신고한 것으로 보고 성공 처리한다.
+- `get_teachtok_feed(p_tab, p_limit, p_offset)`: 피드 한 페이지(security invoker라 RLS·차단 필터 적용). `p_tab`은 `recommended`(최신) / `popular`(좋아요순) / `school`(같은 학교) / `following`. 한 번에 최대 30개. `feed` Edge Function이 호출한다.
+
+### `public_profiles` (뷰)
+
+다른 사용자의 공개 프로필: `id`, `nickname`, `avatar`, `avatar_url`, `school_name`. `authenticated`만 select 가능. 뷰 소유자 권한으로 실행되어 `profiles`의 본인 행 RLS를 우회한다(노출 컬럼은 위 5개뿐).
+
 ## Storage
 
 ### `avatars` 버킷 (프로필 사진)
@@ -218,6 +250,11 @@
 - 폴더 이름(첫 번째)만 검사한다. `lesson_id` 폴더가 실제 본인 수업인지, 파일명이 규칙에 맞는지는 Storage 정책이 강제하지 않는다. 대신 `lesson_materials.file_path` 제약이 `{user_id}/{lesson_id}/` 접두사를 강제한다.
 - 업로드 후 `lesson_materials` row를 insert한다. 수업당 6번째 자료는 DB 트리거가 막지만 Storage 업로드 자체는 막지 않으므로, 앱은 업로드 전에 개수를 확인하고 insert 실패 시 올린 파일을 삭제해야 한다.
 
+### `shortforms` 버킷 (티치톡 영상)
+
+- 비공개. 경로: `{user_id}/{shortform_id}/video.mp4`, `{user_id}/{shortform_id}/thumbnail.jpg`. 100MB, `video/mp4` / `image/jpeg`.
+- 클라이언트는 본인 폴더만 select 가능. 업로드는 Edge Function(service role)이 하고, 피드의 `video_url`은 서명 URL(60분)로 내려준다.
+
 ## 함수
 
 ### `is_nickname_available(p_nickname text) → boolean`
@@ -234,3 +271,7 @@
 ### `enforce_lesson_materials_limit() → trigger`
 
 `lesson_materials`의 수업당 5개 제한을 검사하는 트리거 함수. 자세한 동작은 `lesson_materials` 항목 참고.
+
+### `bump_shortform_like_count()` / `bump_shortform_comment_count()` → trigger
+
+좋아요·댓글 수 카운터 갱신 트리거 함수. `security definer`, `search_path = ''`, 클라이언트 실행 권한 없음.
