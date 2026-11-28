@@ -328,6 +328,10 @@ AI 분석 리포트(비동기 job, 수업당 1개).
 - 신고: `content_reports`는 (신고자, 대상) 중복 시 `23505`가 난다. 앱은 이미 신고한 것으로 보고 성공 처리한다.
 - `get_teachtok_feed(p_tab, p_limit, p_offset)`: 피드 한 페이지(security invoker라 RLS·차단 필터 적용). `p_tab`은 `recommended`(최신) / `popular`(좋아요순) / `school`(같은 학교) / `following`. 한 번에 최대 30개. `feed` Edge Function이 호출한다.
 
+- 답글: `shortform_comments.parent_id`(같은 숏폼의 최상위 댓글만 가능, 한 단계). 규칙은 `check_comment_parent` 트리거가 지키고, 어기면 `23514`가 난다. 답글도 `comment_count`에 포함된다.
+- `get_shortform_comments(p_shortform_id)`: 보이는 댓글을 오래된 순으로 최대 500개(작성자 닉네임, `is_author` 포함). security invoker라 차단 숨김이 적용된다. 앱이 `supabase.rpc`로 직접 호출한다.
+- `get_teachtok_profile(p_user_id)`: 프로필 머리말(닉네임, 아바타, 학교·학년, 팔로워/팔로잉/받은 좋아요 수, 내가 팔로우 중인지, 같이 아는 팔로워 최대 2명 + 총 수). 팔로우 행은 당사자만 볼 수 있어서 security definer로 집계값만 돌려준다. 대상이 없거나 나를 차단했으면 행이 없다. 영상 목록은 `shortforms`를 직접 select 한다.
+
 ### `public_profiles` (뷰)
 
 다른 사용자의 공개 프로필: `id`, `nickname`, `avatar`, `avatar_url`, `school_name`. `authenticated`만 select 가능. 뷰 소유자 권한으로 실행되어 `profiles`의 본인 행 RLS를 우회한다(노출 컬럼은 위 5개뿐).
