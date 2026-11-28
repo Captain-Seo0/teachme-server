@@ -17,7 +17,7 @@
 | 함수 | 상태 |
 | --- | --- |
 | `schools` | 구현됨 |
-| `materials` | 미구현 (501) |
+| `materials` | 구현됨 |
 | `sessions` | 미구현 (501) |
 | `shorts` | 미구현 (501) |
 | `creatomate-webhook` | 미구현 (501) |
@@ -93,3 +93,64 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 ### 비고
 
 - 학교를 목록에서 못 찾으면 앱은 `school_name`만 직접 입력하고 `school_code` / `school_kind`는 null로 저장한다.
+
+---
+
+## `materials` — 수업 자료 처리 (비동기 job)
+
+수업 자료(PDF·PNG·JPG)에서 글자를 뽑아 개념 단위로 나누고 임베딩을 저장한다. AI 학생 질문·힌트·리포트가 이 결과를 교재 근거로 검색한다(RAG).
+수업을 만든 직후(`lesson_materials` insert 이후) 앱이 한 번 호출한다. 다시 호출해도 `pending`/`failed` 자료만 처리하므로 안전하다.
+
+### 요청
+
+`POST /materials`
+
+```json
+{ "lesson_id": "uuid" }
+```
+
+| 필드 | 타입 | 필수 | 설명 |
+| --- | --- | --- | --- |
+| `lesson_id` | uuid | O | 본인 수업 ID |
+
+### 응답 `202` (처리 시작) / `200` (처리할 자료 없음)
+
+```json
+{
+  "lesson_id": "uuid",
+  "started": true,
+  "materials": [{ "id": "uuid", "processing_status": "processing" }]
+}
+```
+
+- `202`: `pending`/`failed` 자료를 `processing`으로 바꾸고 백그라운드에서 처리한다. 응답은 바로 온다.
+- `200` + `started: false`: 처리할 자료가 없다(이미 `processing`/`done`).
+- 진행 상황은 앱이 `lesson_materials.processing_status`를 직접 조회한다(RLS). 완료 `done`, 실패 `failed`(+`processing_error`).
+
+### 처리 순서
+
+1. Storage `lesson-materials`에서 파일을 읽는다.
+2. PDF는 텍스트 레이어를 읽는다. 글자가 200자 미만이면(스캔본) 또는 이미지면 비전 모델로 OCR한다. OCR은 파일당 20MB까지.
+3. `note`에 쪽 범위가 있으면("105P ~ 118P", "3~5쪽", "p.10-20") 그 쪽만 남긴다. 범위에 맞는 쪽이 없으면 전체를 쓴다.
+4. 쪽을 넘지 않게 약 800자 단위로 나누고(자료당 최대 300개) 임베딩(`text-embedding-3-small`, 1536차원)과 함께 `material_chunks`에 저장한다. 재시도 시 기존 조각은 지운다.
+5. 수업의 모든 조각에서 핵심 개념(최대 12개)을 뽑아 `material_concepts`를 다시 만든다.
+
+### 에러
+
+| status | code | 상황 |
+| --- | --- | --- |
+| 400 | `invalid_request` | 본문이 JSON이 아님 |
+| 400 | `invalid_lesson_id` | `lesson_id`가 uuid가 아님 |
+| 401 | — | 로그인하지 않음 |
+| 404 | `lesson_not_found` | 없는 수업이거나 다른 사용자의 수업 |
+| 405 | `method_not_allowed` | POST 외 메서드 |
+
+처리 중 실패는 응답이 아니라 `lesson_materials.processing_error`에 남는다.
+
+| `processing_error` | 상황 |
+| --- | --- |
+| `Could not read the uploaded file` | Storage에서 파일을 못 읽음 |
+| `Scanned files over 20MB cannot be read. Upload a text PDF` | 텍스트 레이어 없는 20MB 초과 파일 |
+| `No readable text in this file` | 글자를 하나도 못 뽑음 |
+| `AI is unavailable` | OpenAI 오류·시간 초과 |
+| `Processing failed` | 그 밖의 오류 |

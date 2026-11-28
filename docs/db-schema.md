@@ -152,6 +152,7 @@
 | `size_bytes` | bigint | not null, 1 ~ 52,428,800 (50MB) | 파일 크기 |
 | `note` | text | null 허용, 최대 200자 | 자료마다 쓰는 범위 메모 (예: "자료구조 PPT 105P ~ 118P") |
 | `processing_status` | `material_status` | not null, default `pending` | 처리 상태 |
+| `processing_error` | text | null 허용 | `failed`일 때 이유 (`materials` 함수가 기록) |
 | `created_at` | timestamptz | not null, default `now()` | |
 
 **인덱스**: `lesson_materials_lesson_id_idx` (`lesson_id`), `lesson_materials_user_id_idx` (`user_id`).
@@ -172,6 +173,45 @@
 | delete | `user_id = auth.uid()` |
 
 - `processing_status`는 서버(Edge Function)가 갱신하는 값이지만, 현재 RLS는 컬럼 단위로 막지 않는다. 필요하면 이후 마이그레이션에서 제한한다.
+
+### `material_chunks`
+
+수업 자료에서 뽑은 글 조각과 임베딩. `materials` 함수가 service role로 쓰고, 앱은 읽기만 한다(수업 중 교재 보기).
+
+| 컬럼 | 타입 | 제약 | 설명 |
+| --- | --- | --- | --- |
+| `id` | bigint | PK, identity | |
+| `material_id` | uuid | not null, `lesson_materials(id)` 참조, on delete cascade | 원본 자료 |
+| `lesson_id` | uuid | not null, `lessons(id)` 참조, on delete cascade | 수업 단위 검색용 |
+| `user_id` | uuid | not null, `auth.users(id)` 참조, on delete cascade | 소유자 |
+| `page` | integer | not null, 1 이상 | 원본 쪽 번호 |
+| `chunk_index` | integer | not null, `(material_id, chunk_index)` 유니크 | 자료 안 순서 |
+| `content` | text | not null, 1~4000자 | 글 조각 (약 800자) |
+| `embedding` | `extensions.vector(1536)` | null 허용 | `text-embedding-3-small` 임베딩 |
+| `created_at` | timestamptz | not null, default `now()` | |
+
+**인덱스**: `material_chunks_lesson_id_idx` (`lesson_id`, `page`, `chunk_index`), `material_chunks_embedding_idx` (hnsw, cosine).
+
+**RLS**: select만 `user_id = auth.uid()`. insert/update/delete 정책 없음 → 앱은 쓰기 불가(service role만).
+
+### `material_concepts`
+
+수업 자료의 핵심 개념(최대 12개). 리포트가 개념마다 정확·모호·누락·오개념을 판정하는 기준.
+
+| 컬럼 | 타입 | 제약 | 설명 |
+| --- | --- | --- | --- |
+| `id` | uuid | PK | |
+| `lesson_id` | uuid | not null, `lessons(id)` 참조, on delete cascade | |
+| `material_id` | uuid | null 허용, `lesson_materials(id)` 참조 | 현재는 수업 단위로 뽑아 null |
+| `user_id` | uuid | not null | 소유자 |
+| `name` | text | not null, 1~100자 | 개념명 |
+| `definition` | text | not null | 자료 기준 정의 |
+| `source_text` | text | null 허용 | 근거 문장 인용 |
+| `page` | integer | null 허용 | 근거 쪽 |
+| `sort_order` | integer | not null, default 0 | 중요도 순서 |
+| `created_at` | timestamptz | not null, default `now()` | |
+
+**RLS**: select만 `user_id = auth.uid()`. 쓰기는 service role만.
 
 ## Storage
 
@@ -230,6 +270,11 @@
 ### `set_updated_at() → trigger`
 
 `updated_at`을 `now()`로 갱신하는 공용 트리거 함수. `profiles`, `lessons`에 연결돼 있다.
+
+### `match_material_chunks(p_lesson_id uuid, p_query_embedding vector(1536), p_match_count int = 4) → table`
+
+- 한 수업의 `material_chunks`에서 코사인 유사도가 높은 순으로 최대 `p_match_count`개(1~20)를 돌려준다. 반환: `id`, `material_id`, `page`, `content`, `similarity`.
+- `security invoker`: RLS가 그대로 적용돼 본인 조각만 검색된다. `authenticated`, `service_role`만 실행 가능.
 
 ### `enforce_lesson_materials_limit() → trigger`
 
