@@ -252,6 +252,8 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 | `audio` | file | O | m4a/aac/mp3/wav/webm, 25MB 이하 |
 | `start_sec` | int | O | 수업 시작 기준 이 조각 시작 초 |
 | `end_sec` | int | O | 이 조각 끝 초 |
+| `speech_start_ms` | int | X | 녹음 파일 안에서 목소리가 시작된 지점(ms). 앱이 마이크 음량으로 잰다 |
+| `speech_end_ms` | int | X | 목소리가 끝난 지점(ms). 둘 다 있을 때만 저장(`lesson_utterances.speech_*_ms`), 숏폼에서 앞뒤 무음을 잘라내는 데 쓴다 |
 
 텍스트로 보낼 때 (`application/json`): `{ "lesson_id", "text", "start_sec", "end_sec" }` (테스트·시연 모드용)
 
@@ -450,9 +452,11 @@ AI 학생이 먼저 말을 건다. 앱이 호출 시점을 정한다(카운트�
 
 `error_code`: `render_failed`(Creatomate 렌더 실패), `store_failed`(영상 저장 실패), `audio_unavailable`, `render_request_failed`.
 
+`rendering`이 1분 넘게 이어지면 이 요청이 Creatomate에 직접 상태를 물어 영상을 저장하고 `ready`/`failed`로 바꾼 결과를 돌려준다(웹훅을 놓친 경우의 복구).
+
 ### `creatomate-webhook`
 
-Creatomate가 렌더 성공·실패 때 호출한다. 사용자 JWT가 없어 `verify_jwt = false`이고, 웹훅 주소의 `?token=`(= `CREATOMATE_WEBHOOK_SECRET`)으로 인증한다. 본문은 믿지 않고 렌더 ID로 Creatomate에서 상태를 다시 읽는다. 성공하면 `{user_id}/{shortform_id}.mp4`(+ `.jpg` 썸네일)를 `shortforms` 버킷에 복사하고 `status = ready`, `published_at`을 채운다.
+Creatomate가 렌더 성공·실패 때 호출한다. 사용자 JWT가 없어 `verify_jwt = false`이고, 웹훅 주소의 `?token=`(= `CREATOMATE_WEBHOOK_SECRET`)으로 인증한다. 본문은 믿지 않고 렌더 ID로 Creatomate에서 상태를 다시 읽는다. 아직 완료로 안 보이면 3초 간격으로 최대 5번 다시 읽고, 그래도 아니면 `503 render_not_final`(Creatomate 재시도 + `GET /shorts` 복구). 성공하면 `{user_id}/{shortform_id}.mp4`(+ `.jpg` 썸네일)를 `shortforms` 버킷에 복사하고 `status = ready`, `published_at`을 채운다.
 
 ### 준비물
 

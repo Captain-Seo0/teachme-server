@@ -23,7 +23,26 @@ const AUDIO_EXT: Record<string, string> = {
   "audio/webm": "webm",
 };
 
-type Input = { lessonId: string; text: string; audio: File | null; startSec: number; endSec: number };
+type Input = {
+  lessonId: string;
+  text: string;
+  audio: File | null;
+  startSec: number;
+  endSec: number;
+  /** Voice range inside the audio file (ms), measured by the app. Null when unknown. */
+  speech: { startMs: number; endMs: number } | null;
+};
+
+/** Longest chunk the app records is 25 s; anything far beyond is a bad value. */
+const MAX_SPEECH_MS = 60_000;
+
+function readSpeech(start: unknown, end: unknown): Input["speech"] {
+  if (start == null || end == null || start === "" || end === "") return null;
+  const s = Math.round(Number(start));
+  const e = Math.round(Number(end));
+  if (!Number.isFinite(s) || !Number.isFinite(e) || s < 0 || e <= s || e > MAX_SPEECH_MS) return null;
+  return { startMs: s, endMs: e };
+}
 
 async function readInput(req: Request): Promise<Input> {
   const type = req.headers.get("content-type") ?? "";
@@ -44,6 +63,7 @@ async function readInput(req: Request): Promise<Input> {
       audio: audio instanceof File && audio.size > 0 ? audio : null,
       startSec,
       endSec: Math.max(startSec, toSec(form.get("end_sec"))),
+      speech: readSpeech(form.get("speech_start_ms"), form.get("speech_end_ms")),
     };
   }
 
@@ -60,6 +80,7 @@ async function readInput(req: Request): Promise<Input> {
     audio: null,
     startSec,
     endSec: Math.max(startSec, toSec(body.end_sec)),
+    speech: null,
   };
 }
 
@@ -134,6 +155,9 @@ export async function handleTurn(req: Request): Promise<Response> {
     end_sec: input.endSec,
     question_id: pending?.id ?? null,
     audio_path: audioPath,
+    // Only meaningful with the recording it was measured on.
+    speech_start_ms: audioPath && input.speech ? input.speech.startMs : null,
+    speech_end_ms: audioPath && input.speech ? input.speech.endMs : null,
   });
   if (utterError) throw utterError;
   if (pending) {

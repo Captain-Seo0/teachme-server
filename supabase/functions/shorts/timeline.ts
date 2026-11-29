@@ -7,6 +7,9 @@ export interface UtteranceRow {
   start_sec: number;
   end_sec: number | null;
   audio_path: string | null;
+  /** Where speech starts / ends inside the recording (ms from the file start). Null on older lessons. */
+  speech_start_ms?: number | null;
+  speech_end_ms?: number | null;
 }
 
 /** One teacher utterance that has a recording: the unit a highlight is made of. */
@@ -16,6 +19,9 @@ export interface Clip {
   audioPath: string;
   /** Position in the lesson (seconds). Used to find explanations that led to a solved question. */
   lessonStartSec: number;
+  /** Seconds skipped at the start of the recording (the quiet part before the teacher speaks). */
+  trimStartSec: number;
+  /** Seconds played from `trimStartSec`. */
   durationSec: number;
 }
 
@@ -37,15 +43,46 @@ function estimateSec(text: string): number {
   return Math.min(MAX_CLIP_SEC, Math.max(2, Math.round(text.length / 4)));
 }
 
+/** Quiet kept around the speech so words are not clipped (metering is polled every 150 ms). */
+export const SPEECH_PAD_BEFORE_SEC = 0.25;
+export const SPEECH_PAD_AFTER_SEC = 0.35;
+/**
+ * The app ends a chunk after 1.3 s of quiet, so a chunk shorter than the 25 s cap ends with that pause.
+ * Used only for older recordings that have no speech offsets.
+ */
+export const PAUSE_TAIL_SEC = 1.0;
+const MAX_CHUNK_SEC = 24;
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/** The part of one recording to play: speech offsets when known, else the whole file minus the pause tail. */
+export function playRange(row: UtteranceRow): { trimStartSec: number; durationSec: number } | null {
+  const measured = row.end_sec != null ? row.end_sec - row.start_sec : 0;
+  const s = row.speech_start_ms;
+  const e = row.speech_end_ms;
+  if (typeof s === "number" && typeof e === "number" && e > s && s >= 0) {
+    const start = Math.max(0, s / 1000 - SPEECH_PAD_BEFORE_SEC);
+    let end = e / 1000 + SPEECH_PAD_AFTER_SEC;
+    if (measured > 0) end = Math.min(end, measured + 1); // end_sec is rounded to whole seconds
+    const length = end - start;
+    if (length < MIN_CLIP_SEC) return null;
+    return { trimStartSec: round2(start), durationSec: round2(Math.min(length, MAX_CLIP_SEC)) };
+  }
+  if (measured >= MIN_CLIP_SEC) {
+    const tail = measured >= 3 && measured < MAX_CHUNK_SEC ? PAUSE_TAIL_SEC : 0;
+    return { trimStartSec: 0, durationSec: Math.min(measured - tail, MAX_CLIP_SEC) };
+  }
+  return null;
+}
+
 /** Teacher utterances with a recording and some text, in lesson order. */
 export function toClips(rows: UtteranceRow[]): Clip[] {
   const clips: Clip[] = [];
   for (const row of rows) {
     const text = row.text.trim();
     if (!row.audio_path || !text) continue;
-    const measured = row.end_sec != null ? row.end_sec - row.start_sec : 0;
-    const durationSec = measured >= MIN_CLIP_SEC ? Math.min(measured, MAX_CLIP_SEC) : estimateSec(text);
-    clips.push({ id: row.id, text, audioPath: row.audio_path, lessonStartSec: row.start_sec, durationSec });
+    const range = playRange(row) ?? { trimStartSec: 0, durationSec: estimateSec(text) };
+    clips.push({ id: row.id, text, audioPath: row.audio_path, lessonStartSec: row.start_sec, ...range });
   }
   return clips;
 }
@@ -142,7 +179,7 @@ export type AiStudent = "dapdapi" | "chorongi" | "ttokttogi" | "kkanjogi";
 
 export interface RenderInput {
   /** Clips in play order with a ready-to-fetch audio URL. */
-  clips: { text: string; durationSec: number; audioUrl: string; bubble?: string | null }[];
+  clips: { text: string; durationSec: number; trimStartSec?: number; audioUrl: string; bubble?: string | null }[];
   /** Public URL prefix of the `shorts-assets` bucket (no trailing slash). */
   assetsBaseUrl: string;
   student: AiStudent;
@@ -153,6 +190,7 @@ export interface RenderInput {
 
 export const CANVAS = { width: 1080, height: 1920, frameRate: 30 } as const;
 export const AI_LABEL = "AI로 자동 생성됨";
+export const AUDIO_FADE_SEC = 0.08;
 
 /**
  * Layout, percent of the 1080x1920 canvas. Worked out from the real art:
@@ -244,7 +282,17 @@ export function buildRenderRequest(input: RenderInput) {
       if (last && last.text === clip.bubble && last.end === t) last.end = Math.round((t + clip.durationSec) * 100) / 100;
       else bubbles.push({ text: clip.bubble, start: t, end: Math.round((t + clip.durationSec) * 100) / 100 });
     }
-    elements.push({ type: "audio", source: clip.audioUrl, time: t, duration: clip.durationSec });
+    elements.push({
+      type: "audio",
+      source: clip.audioUrl,
+      time: t,
+      duration: clip.durationSec,
+      trim_start: clip.trimStartSec ?? 0,
+      trim_duration: clip.durationSec,
+      // Short fades hide the click where one recording is cut into the next.
+      audio_fade_in: AUDIO_FADE_SEC,
+      audio_fade_out: AUDIO_FADE_SEC,
+    });
     elements.push({
       type: "text",
       text: clip.text,

@@ -7,13 +7,19 @@
 // On success the mp4 + a jpg thumbnail are copied into the private `shortforms` bucket as
 // {user_id}/{shortform_id}.mp4 / .jpg and the row becomes `ready` (visible in the feed).
 //
+// Creatomate can call a moment before its API reports the final state, so the render is read again a few times.
+// `shorts` (GET) repairs a row that still got stuck, so a missed webhook is never permanent.
+//
 // Secrets: CREATOMATE_API_KEY, CREATOMATE_WEBHOOK_SECRET
 
 import { AppError, jsonResponse, withErrorHandling } from "../_shared/errors.ts";
+import {
+  fetchFinalRender,
+  finishShortform,
+  RenderLookupError,
+  StoreError,
+} from "../_shared/shortformRender.ts";
 import { createAdminClient } from "../_shared/supabase.ts";
-
-const BUCKET = "shortforms";
-const RENDER_URL = "https://api.creatomate.com/v1/renders";
 
 function requireEnv(name: string): string {
   const value = Deno.env.get(name);
@@ -34,20 +40,6 @@ function safeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-interface CreatomateRender {
-  id: string;
-  status: string; // planned | waiting | transcribing | rendering | succeeded | failed
-  url?: string;
-  snapshot_url?: string;
-  error_message?: string;
-}
-
-async function download(url: string): Promise<Uint8Array> {
-  const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
-  if (!res.ok) throw new Error(`download failed (${res.status}): ${url.split("?")[0]}`);
-  return new Uint8Array(await res.arrayBuffer());
-}
-
 Deno.serve(withErrorHandling(async (req) => {
   if (req.method !== "POST") throw new AppError(405, "method_not_allowed", "Use POST");
 
@@ -60,18 +52,10 @@ Deno.serve(withErrorHandling(async (req) => {
   const renderId = typeof body?.id === "string" ? body.id : "";
   if (!renderId) throw new AppError(400, "invalid_request", "Missing render id");
 
-  // Read the render back instead of trusting the body.
-  const res = await fetch(`${RENDER_URL}/${encodeURIComponent(renderId)}`, {
-    headers: { Authorization: `Bearer ${apiKey}` },
-    signal: AbortSignal.timeout(20000),
-  });
-  if (!res.ok) throw new AppError(502, "render_lookup_failed", "Could not read the render from Creatomate");
-  const render = await res.json() as CreatomateRender;
-
   const admin = createAdminClient();
   const { data: row, error } = await admin
     .from("shortforms")
-    .select("id, user_id, status, creatomate_render_id")
+    .select("id, user_id, status")
     .eq("creatomate_render_id", renderId)
     .maybeSingle();
   if (error) throw error;
@@ -79,54 +63,23 @@ Deno.serve(withErrorHandling(async (req) => {
   if (!row) return jsonResponse({ ok: true, ignored: true });
   if (row.status === "ready") return jsonResponse({ ok: true, already_ready: true });
 
-  if (render.status === "failed") {
-    console.error("creatomate-webhook: render failed", renderId, render.error_message);
-    await admin.from("shortforms").update({ status: "failed", error_code: "render_failed" }).eq("id", row.id);
-    return jsonResponse({ ok: true, status: "failed" });
-  }
-  if (render.status !== "succeeded" || !render.url) {
-    return jsonResponse({ ok: true, ignored: true, status: render.status });
-  }
-
-  const videoPath = `${row.user_id}/${row.id}.mp4`;
-  const thumbnailPath = `${row.user_id}/${row.id}.jpg`;
   try {
-    const video = await download(render.url);
-    const up = await admin.storage.from(BUCKET).upload(videoPath, video, { contentType: "video/mp4", upsert: true });
-    if (up.error) throw up.error;
-
-    let thumbnail: string | null = null;
-    if (render.snapshot_url) {
-      try {
-        const image = await download(render.snapshot_url);
-        const t = await admin.storage.from(BUCKET).upload(thumbnailPath, image, {
-          contentType: "image/jpeg",
-          upsert: true,
-        });
-        if (t.error) throw t.error;
-        thumbnail = thumbnailPath;
-      } catch (err) {
-        // A missing thumbnail must not block publishing the video.
-        console.warn("creatomate-webhook: thumbnail skipped", err);
-      }
+    // Read the render back instead of trusting the body.
+    const render = await fetchFinalRender(apiKey, renderId);
+    const result = await finishShortform(admin, row, render);
+    if (result === "pending") {
+      console.warn("creatomate-webhook: render still not final", renderId, render.status);
+      // 503 asks Creatomate to call again; `shorts` GET also repairs the row on the next app poll.
+      throw new AppError(503, "render_not_final", "The render is not finished yet");
     }
-
-    const { error: updateError } = await admin
-      .from("shortforms")
-      .update({
-        status: "ready",
-        video_path: videoPath,
-        thumbnail_path: thumbnail,
-        published_at: new Date().toISOString(),
-        error_code: null,
-      })
-      .eq("id", row.id);
-    if (updateError) throw updateError;
-    return jsonResponse({ ok: true, status: "ready" });
+    return jsonResponse({ ok: true, status: result });
   } catch (err) {
-    console.error("creatomate-webhook: storing the video failed", err);
-    await admin.from("shortforms").update({ status: "failed", error_code: "store_failed" }).eq("id", row.id);
+    if (err instanceof RenderLookupError) {
+      console.error("creatomate-webhook:", err.message);
+      throw new AppError(502, "render_lookup_failed", "Could not read the render from Creatomate");
+    }
     // 500 so Creatomate retries; the retry sees status "failed" and tries the copy again.
-    throw new AppError(500, "store_failed", "Could not store the rendered video");
+    if (err instanceof StoreError) throw new AppError(500, "store_failed", "Could not store the rendered video");
+    throw err;
   }
 }));
