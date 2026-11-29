@@ -308,11 +308,11 @@ AI 분석 리포트(비동기 job, 수업당 1개).
 
 **RLS**: select만 본인. 쓰기는 service role.
 
-### 티치톡 테이블 (`20261202000000_create_shortform_tables.sql`)
+### 티치톡 테이블 (`20261202000100_create_shortform_tables.sql`)
 
 | 테이블 | 핵심 컬럼 | 클라이언트 권한 (RLS) |
 |---|---|---|
-| `shortforms` | `lesson_id`(unique, 수업당 1개), `user_id`, `title`, `subject_name`, `unit_name`, `ai_student`, `ai_generated`, `status`, `target_duration_sec`(30~60, 기본 45), `duration_sec`, `script`, `creatomate_render_id`, `video_path`, `thumbnail_path`, `error_code`, `like_count`, `comment_count`, `published_at` | select만: `status='ready'`이거나 본인 것. insert/update/delete는 Edge Function(service role)만 |
+| `shortforms` | `lesson_id`(unique, 수업당 1개), `user_id`, `title`, `subject_name`, `unit_name`, `ai_student`, `ai_generated`, `status`, `target_duration_sec`(30~60, 기본 45), `duration_sec`, `script`, `creatomate_render_id`, `video_path`, `thumbnail_path`, `error_code`, `like_count`, `comment_count`, `published_at` | select: 본인 것, 또는 `status='ready'` + `visibility='public'` + 차단 관계 없음. 본인은 `title`/`is_pinned`/`visibility` update와 delete 가능. insert와 그 외 컬럼 update는 Edge Function(service role)만 |
 | `shortform_likes` | PK(`shortform_id`,`user_id`) | 본인 행 select/insert/delete. `ready` 숏폼에만 insert |
 | `shortform_saves` | PK(`shortform_id`,`user_id`) | 〃 |
 | `shortform_comments` | `shortform_id`, `user_id`, `body`(1~500자, 앞뒤 공백 불가) | 보이는 숏폼의 댓글 select, 본인 insert/delete |
@@ -327,6 +327,13 @@ AI 분석 리포트(비동기 job, 수업당 1개).
 - 차단 (`20261202100000_add_teachtok_feed_and_blocking.sql`): `has_block_with(other)`(security definer)가 내가 차단했거나 나를 차단한 관계를 판정한다. `shortforms`·`shortform_comments` select 정책이 이를 써서 상대방의 영상·댓글을 숨기고(본인 행은 제외), 차단한 사용자의 영상에는 댓글을 달 수 없다. `user_blocks` insert 시 트리거(`remove_follows_on_block`)가 양방향 `follows`를 지운다.
 - 신고: `content_reports`는 (신고자, 대상) 중복 시 `23505`가 난다. 앱은 이미 신고한 것으로 보고 성공 처리한다.
 - `get_teachtok_feed(p_tab, p_limit, p_offset)`: 피드 한 페이지(security invoker라 RLS·차단 필터 적용). `p_tab`은 `recommended`(최신) / `popular`(좋아요순) / `school`(같은 학교) / `following`. 한 번에 최대 30개. `feed` Edge Function이 호출한다.
+
+- 답글: `shortform_comments.parent_id`(같은 숏폼의 최상위 댓글만 가능, 한 단계). 규칙은 `check_comment_parent` 트리거가 지키고, 어기면 `23514`가 난다. 답글도 `comment_count`에 포함된다.
+- `get_shortform_comments(p_shortform_id)`: 보이는 댓글을 오래된 순으로 최대 500개(작성자 닉네임, `is_author` 포함). security invoker라 차단 숨김이 적용된다. 앱이 `supabase.rpc`로 직접 호출한다.
+- `get_teachtok_profile(p_user_id)`: 프로필 머리말(닉네임, 아바타, 학교·학년, 팔로워/팔로잉/받은 좋아요 수, 내가 팔로우 중인지, 같이 아는 팔로워 최대 2명 + 총 수). 팔로우 행은 당사자만 볼 수 있어서 security definer로 집계값만 돌려준다. 대상이 없거나 나를 차단했으면 행이 없다. 영상 목록은 `shortforms`를 직접 select 한다.
+
+- 내 영상 관리 (`20261202300000_add_shortform_pin_visibility_and_liked_list.sql`): `shortforms.is_pinned`(프로필 맨 위 고정), `shortforms.visibility`(`public` / `private`). `private`은 본인에게만 보인다(피드, 프로필, 댓글, 좋아요 모두 `shortforms` select 정책을 따른다). 본인 행만 `title`, `is_pinned`, `visibility`를 update 할 수 있고(다른 컬럼은 권한 없음 `42501`), 본인 행만 delete 할 수 있다. delete는 좋아요·저장·댓글을 함께 지우지만 `shortforms` 버킷의 파일은 지우지 않으므로 서버 작업으로 정리해야 한다.
+- `get_my_liked_shortforms(p_limit, p_offset)`: 내가 좋아요한 영상을 최근 좋아요 순으로(최대 60개). 숨겨진(차단, 비공개) 영상은 빠진다. 좋아요 탭은 본인만 볼 수 있다.
 
 ### `public_profiles` (뷰)
 
