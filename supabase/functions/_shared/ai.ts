@@ -36,8 +36,22 @@ export interface TranscribeOptions {
   fileName?: string;
 }
 
+/**
+ * Quality signals for one piece of recognized text. Which fields are filled depends on the model:
+ *  - whisper-1 (verbose_json): one entry per segment with no_speech_prob, avg_logprob, compression_ratio.
+ *  - gpt-4o-*-transcribe (json + logprobs): one entry for the whole text, with the mean token
+ *    logprob only. These models have no verbose_json, so no_speech_prob does not exist for them.
+ */
+export interface TranscribeSegment {
+  text: string;
+  noSpeechProb: number | null;
+  avgLogprob: number | null;
+  compressionRatio: number | null;
+}
+
 export interface TranscribeResult {
   text: string;
+  segments: TranscribeSegment[];
 }
 
 /**
@@ -131,6 +145,29 @@ async function chatJson<T>(messages: unknown[], options: ChatJsonOptions = {}): 
   }
 }
 
+const finiteOrNull = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+/** whisper-1 verbose_json → segments. Exported for tests. */
+export function whisperSegments(data: unknown): TranscribeSegment[] {
+  const raw = (data as { segments?: Record<string, unknown>[] } | null)?.segments;
+  if (!Array.isArray(raw)) return [];
+  return raw.map((s) => ({
+    text: String(s?.text ?? "").trim(),
+    noSpeechProb: finiteOrNull(s?.no_speech_prob),
+    avgLogprob: finiteOrNull(s?.avg_logprob),
+    compressionRatio: finiteOrNull(s?.compression_ratio),
+  }));
+}
+
+/** gpt-4o-*-transcribe json + logprobs → one segment with the mean token logprob. Exported for tests. */
+export function tokenSegment(text: string, logprobs: unknown): TranscribeSegment {
+  const values = (Array.isArray(logprobs) ? logprobs : [])
+    .map((t) => finiteOrNull((t as { logprob?: unknown } | null)?.logprob))
+    .filter((v): v is number => v !== null);
+  const avgLogprob = values.length > 0 ? values.reduce((a, b) => a + b, 0) / values.length : null;
+  return { text, noSpeechProb: null, avgLogprob, compressionRatio: null };
+}
+
 const EMBED_BATCH = 64;
 /** Keeps the transcript inside one response (max_tokens) when no page range is given. */
 const OCR_MAX_PAGES = 30;
@@ -143,10 +180,21 @@ export const ai: AiProvider = {
     form.append("file", audio, options.fileName ?? "speech.m4a");
     form.append("model", AI_MODELS.stt);
     form.append("language", "ko");
+    // Deterministic decoding: fewer invented words on silence / noise.
+    form.append("temperature", "0");
     if (options.prompt) form.append("prompt", options.prompt.slice(0, 500));
+    const whisper = AI_MODELS.stt.startsWith("whisper");
+    if (whisper) {
+      form.append("response_format", "verbose_json");
+    } else {
+      // gpt-4o-*-transcribe only supports json; logprobs is the only quality signal it can return.
+      form.append("response_format", "json");
+      form.append("include[]", "logprobs");
+    }
     const res = await openai("/audio/transcriptions", { method: "POST", body: form }, 30_000);
     const data = await res.json();
-    return { text: String(data?.text ?? "").trim() };
+    const text = String(data?.text ?? "").trim();
+    return { text, segments: whisper ? whisperSegments(data) : [tokenSegment(text, data?.logprobs)] };
   },
 
   async embed(texts) {
