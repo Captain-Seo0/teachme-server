@@ -158,7 +158,7 @@
 
 **RLS** (대상 role: `authenticated`): select / insert / update / delete 모두 `user_id = auth.uid()` (insert·update는 with check도 동일).
 
-**컬럼 권한** (`20261205000000_restrict_lesson_columns.sql`): RLS는 소유자만 검사하므로, `authenticated`의 table-level insert/update를 회수하고 필요한 컬럼만 열었다. service_role은 영향 없다.
+**컬럼 권한** (`20261205000000_restrict_lesson_columns.sql`): RLS는 소유자만 검사하므로, `authenticated`의 table-level insert/update를 회수하고 필요한 컬럼만 열었다. service_role은 영향 없다. `anon`의 insert/update 권한도 `lessons`, `lesson_materials`, `lesson_memos` 세 테이블 모두에서 회수했다(Supabase 기본 권한이었고 RLS가 막고 있었다).
 
 | 동작 | 허용 컬럼 |
 | --- | --- |

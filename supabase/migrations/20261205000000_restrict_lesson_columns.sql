@@ -13,6 +13,9 @@
 --                             size_bytes, note                      update: note (by design)
 --   lesson_memos      upsert: lesson_id, user_id, mode, strokes, text
 --
+-- `anon` also holds INSERT/UPDATE on these tables (Supabase default privileges).
+-- RLS already denies it, but it never writes here, so the privileges are revoked.
+--
 -- Also: file_path must not contain '..' segments (or encoded dots), and the memo
 -- update policy now re-checks that the lesson belongs to the caller.
 --
@@ -33,6 +36,18 @@
 --   grant insert, update on public.lessons to authenticated;
 --   grant insert, update on public.lesson_materials to authenticated;
 --   grant insert, update on public.lesson_memos to authenticated;
+--   -- 4. anon privileges back (Supabase default)
+--   grant insert, update on public.lessons to anon;
+--   grant insert, update on public.lesson_materials to anon;
+--   grant insert, update on public.lesson_memos to anon;
+
+-- ---------------------------------------------------------------------------
+-- anon: no writes on lesson tables (SELECT and RLS are not touched).
+-- ---------------------------------------------------------------------------
+
+revoke insert, update on public.lessons from anon;
+revoke insert, update on public.lesson_materials from anon;
+revoke insert, update on public.lesson_memos from anon;
 
 -- ---------------------------------------------------------------------------
 -- lessons: insert only the three columns the app sends; no client updates.
