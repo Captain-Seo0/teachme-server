@@ -56,7 +56,7 @@ export interface StudentLine {
   text: string;
 }
 
-const MAX_BUBBLE_CHARS = 70;
+const MAX_BUBBLE_CHARS = 45;
 
 /** One short line for the bubble: whitespace collapsed, cut at a word boundary with an ellipsis. */
 export function bubbleTextFor(text: string, max = MAX_BUBBLE_CHARS): string {
@@ -155,10 +155,24 @@ export const CANVAS = { width: 1080, height: 1920, frameRate: 30 } as const;
 export const AI_LABEL = "AI로 자동 생성됨";
 
 /**
- * Where the AI student's text goes: inside the empty speech bubble drawn in the student image.
- * Percent of the 1080x1920 canvas. First guess, tune after a real render (it depends on the art).
+ * Layout, percent of the 1080x1920 canvas. Worked out from the real art:
+ * - classroom-bg.png (444x789, 9:16): chalkboard x 21~84%, y 14~35%; lockers 43~59%; floor from 59%.
+ * - <student>-full.png (412x508): the speech bubble is the ellipse at x 51~90%, y 0~19% of the image.
+ * Change these if the art changes.
  */
-export const BUBBLE = { x: "62%", y: "33%", width: "32%", height: "9%" } as const;
+export const LAYOUT = {
+  /** Subject name inside the chalkboard. */
+  subject: { x: "52.5%", y: "24.5%", width: "56%" },
+  /** The student picture (desk + speech bubble). */
+  student: { x: "50%", y: "66%", width: "80%", height: "55.5%" },
+  /** Subtitle of the teacher's explanation, on the floor below the desk. */
+  subtitle: { y: "89%", width: "88%" },
+  /** "AI generated" label at the very bottom. */
+  label: { y: "97%" },
+} as const;
+
+/** The AI student's text goes inside the empty speech bubble drawn in the student image. */
+export const BUBBLE = { x: "66.5%", y: "43.5%", width: "28%", height: "8.5%" } as const;
 
 /**
  * Files expected in the public `shorts-assets` bucket.
@@ -185,13 +199,21 @@ export function buildRenderRequest(input: RenderInput) {
 
   const elements: Record<string, unknown>[] = [
     { type: "image", source: url(ASSET_FILES.background), x: "50%", y: "50%", width: "100%", height: "100%", fit: "cover" },
-    { type: "image", source: url(ASSET_FILES.student(input.student)), x: "50%", y: "58%", width: "52%", fit: "contain" },
+    {
+      type: "image",
+      source: url(ASSET_FILES.student(input.student)),
+      x: LAYOUT.student.x,
+      y: LAYOUT.student.y,
+      width: LAYOUT.student.width,
+      height: LAYOUT.student.height,
+      fit: "contain",
+    },
     {
       type: "text",
       text: input.subjectName,
-      x: "50%",
-      y: "13%",
-      width: "70%",
+      x: LAYOUT.subject.x,
+      y: LAYOUT.subject.y,
+      width: LAYOUT.subject.width,
       x_alignment: "50%",
       y_alignment: "50%",
       font_family: "Noto Sans KR",
@@ -203,7 +225,7 @@ export function buildRenderRequest(input: RenderInput) {
       type: "text",
       text: AI_LABEL,
       x: "50%",
-      y: "95%",
+      y: LAYOUT.label.y,
       width: "80%",
       x_alignment: "50%",
       y_alignment: "50%",
@@ -229,8 +251,8 @@ export function buildRenderRequest(input: RenderInput) {
       time: t,
       duration: clip.durationSec,
       x: "50%",
-      y: "84%",
-      width: "88%",
+      y: LAYOUT.subtitle.y,
+      width: LAYOUT.subtitle.width,
       x_alignment: "50%",
       y_alignment: "50%",
       font_family: "Noto Sans KR",
@@ -258,7 +280,7 @@ export function buildRenderRequest(input: RenderInput) {
       font_family: "Noto Sans KR",
       font_weight: "700",
       font_size_maximum: "3.2 vmin",
-      font_size_minimum: "1.8 vmin",
+      font_size_minimum: "1.6 vmin",
       fill_color: "#333333",
     });
   }
