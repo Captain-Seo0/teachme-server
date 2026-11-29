@@ -64,6 +64,10 @@ assert.deepEqual(audios.map((a) => a.duration), [5, 7.5]);
 const texts = req.source.elements.filter((e) => e.type === "text");
 assert.ok(texts.some((t) => t.text === AI_LABEL), "AI label missing");
 assert.ok(req.source.elements.some((e) => e.source?.endsWith(ASSET_FILES.student("kkanjogi"))));
+const bg = req.source.elements.filter((e) => e.type === "image" && e.source?.endsWith(ASSET_FILES.background));
+assert.equal(bg.length, 1, "exactly one background image");
+assert.equal(bg[0].width, "100%");
+assert.equal(bg[0].height, "100%");
 assert.equal(totalDuration([{ durationSec: 0.1 }, { durationSec: 0.2 }]), 0.3);
 
 console.log("timeline: ok");

@@ -124,10 +124,13 @@ export interface RenderInput {
 export const CANVAS = { width: 1080, height: 1920, frameRate: 30 } as const;
 export const AI_LABEL = "AI로 자동 생성됨";
 
-/** Files expected in the public `shorts-assets` bucket. */
+/**
+ * Files expected in the public `shorts-assets` bucket.
+ * `background` is one finished 9:16 classroom picture (board, shelves, floor; 1080x1920 is ideal).
+ * Replace the file with the same name to change the look, no code change needed.
+ */
 export const ASSET_FILES = {
-  chalkboard: "chalkboard.png",
-  floor: "classroom-floor.png",
+  background: "classroom-bg.png",
   student: (s: AiStudent) => `${s}-full.png`,
 } as const;
 
@@ -136,7 +139,7 @@ export function totalDuration(clips: { durationSec: number }[]): number {
 }
 
 /**
- * Builds the `source` of a render request: classroom background, the AI student, one audio + subtitle
+ * Builds the `source` of a render request: the classroom background picture, the AI student, one audio + subtitle
  * per clip placed back to back, and the "AI generated" label (REQ-55).
  * Layout numbers are the first draft; tweak them here after looking at a real render.
  */
@@ -145,9 +148,7 @@ export function buildRenderRequest(input: RenderInput) {
   const duration = totalDuration(input.clips);
 
   const elements: Record<string, unknown>[] = [
-    { type: "shape", path: "M 0 0 L 100 0 L 100 100 L 0 100 L 0 0 Z", fill_color: "#F3E9D2", x: "50%", y: "50%", width: "100%", height: "100%" },
-    { type: "image", source: url(ASSET_FILES.chalkboard), x: "50%", y: "19%", width: "86%", fit: "contain" },
-    { type: "image", source: url(ASSET_FILES.floor), x: "50%", y: "76%", width: "100%", height: "48%", fit: "cover" },
+    { type: "image", source: url(ASSET_FILES.background), x: "50%", y: "50%", width: "100%", height: "100%", fit: "cover" },
     { type: "image", source: url(ASSET_FILES.student(input.student)), x: "50%", y: "58%", width: "52%", fit: "contain" },
     {
       type: "text",

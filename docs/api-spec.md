@@ -448,5 +448,5 @@ Creatomate가 렌더 성공·실패 때 호출한다. 사용자 JWT가 없어 `v
 ### 준비물
 
 - Secrets: `CREATOMATE_API_KEY`, `CREATOMATE_WEBHOOK_SECRET`(임의의 긴 문자열)
-- 공개 버킷 `shorts-assets`(마이그레이션 `20261205000000`)에 이미지 업로드: `chalkboard.png`, `classroom-floor.png`, `dapdapi-full.png`, `chorongi-full.png`, `ttokttogi-full.png`, `kkanjogi-full.png`
+- 공개 버킷 `shorts-assets`(마이그레이션 `20261205000000`)에 이미지 업로드: `classroom-bg.png`(칠판·선반·바닥이 합쳐진 9:16 배경 한 장, 1080×1920 권장), `dapdapi-full.png`, `chorongi-full.png`, `ttokttogi-full.png`, `kkanjogi-full.png`
 - 영상 레이아웃(위치·글꼴·크기)은 `supabase/functions/shorts/timeline.ts`의 `buildRenderRequest`에 있다.
