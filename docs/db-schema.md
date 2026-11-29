@@ -158,6 +158,15 @@
 
 **RLS** (대상 role: `authenticated`): select / insert / update / delete 모두 `user_id = auth.uid()` (insert·update는 with check도 동일).
 
+**컬럼 권한** (`20261205000000_restrict_lesson_columns.sql`): RLS는 소유자만 검사하므로, `authenticated`의 table-level insert/update를 회수하고 필요한 컬럼만 열었다. service_role은 영향 없다.
+
+| 동작 | 허용 컬럼 |
+| --- | --- |
+| insert | `user_id`, `subject_name`, `ai_student` |
+| update | 없음 (현재 앱이 수업을 수정하지 않는다. 필요해지면 새 마이그레이션으로 컬럼을 연다) |
+
+`status`, `started_at`, `ended_at`, `duration_sec`, `used_hint`는 서버(Edge Function)만 쓴다.
+
 ### `lesson_materials`
 
 수업 자료 파일 메타데이터. 실제 파일은 `lesson-materials` 버킷에 있다.
@@ -167,7 +176,7 @@
 | `id` | uuid | PK, default `gen_random_uuid()` | |
 | `lesson_id` | uuid | not null, `lessons(id)` 참조, on delete cascade | 소속 수업 |
 | `user_id` | uuid | not null, `auth.users(id)` 참조, on delete cascade | 소유자 |
-| `file_path` | text | not null, `{user_id}/{lesson_id}/` 로 시작해야 함 (`lesson_materials_file_path_check`) | Storage 경로 |
+| `file_path` | text | not null, `{user_id}/{lesson_id}/` 로 시작해야 하고 `..` 경로 구간과 `%2e`를 포함할 수 없음 (`lesson_materials_file_path_check`) | Storage 경로 |
 | `file_name` | text | not null, 1~255자 | 원본 파일명 |
 | `mime_type` | text | not null, `application/pdf` / `image/png` / `image/jpeg` | |
 | `size_bytes` | bigint | not null, 1 ~ 52,428,800 (50MB) | 파일 크기 |
@@ -193,7 +202,12 @@
 | update | `user_id = auth.uid()` (바꾼 뒤에도 본인 수업이어야 함) |
 | delete | `user_id = auth.uid()` |
 
-- `processing_status`는 서버(Edge Function)가 갱신하는 값이지만, 현재 RLS는 컬럼 단위로 막지 않는다. 필요하면 이후 마이그레이션에서 제한한다.
+**컬럼 권한** (`20261205000000_restrict_lesson_columns.sql`): `processing_status`, `processing_error`는 서버(Edge Function)만 쓴다. 앱이 직접 바꾸면 처리를 건너뛰거나 재처리를 반복해 AI 비용이 늘 수 있어, `authenticated`의 table-level insert/update를 회수하고 컬럼만 열었다.
+
+| 동작 | 허용 컬럼 |
+| --- | --- |
+| insert | `lesson_id`, `user_id`, `file_path`, `file_name`, `mime_type`, `size_bytes`, `note` |
+| update | `note` |
 
 ### `material_chunks`
 
@@ -286,7 +300,9 @@ AI 학생 질문 1개 = 1행 = 리포트 질문 타임라인 한 칸. `sessions`
 | `text` | text | not null, 5000자 이하 | 키보드 메모 |
 | `updated_at` | timestamptz | not null | `set_updated_at` 트리거 |
 
-**RLS**: select/update 본인, insert는 본인 + 본인 수업일 때. delete 없음.
+**RLS**: select 본인, insert·update는 본인 + 본인 수업일 때(update도 `with check`로 수업 소유를 다시 확인). delete 없음.
+
+**컬럼 권한** (`20261205000000_restrict_lesson_columns.sql`): `authenticated`는 `lesson_id`, `user_id`, `mode`, `strokes`, `text`만 insert/update할 수 있다(`updated_at`은 트리거). 앱의 upsert는 payload의 모든 컬럼을 update 대상으로 삼으므로 `lesson_id`, `user_id`도 열려 있고, 정책의 `with check`가 본인 수업만 가리키게 한다.
 
 ### `lesson_reports`
 
