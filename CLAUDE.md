@@ -38,10 +38,11 @@
 
 ## 구조
 
-- `supabase/functions/_shared/` — `ai.ts`(OpenAI: chatJson, transcribe, embed, ocr), `supabase.ts`, `cors.ts`, `errors.ts`, `prompts/`(도메인 프롬프트)
+- `supabase/functions/_shared/` — `ai.ts`(OpenAI: chatJson, transcribe, embed, ocr), `supabase.ts`, `cors.ts`, `errors.ts`, `prompts/`(도메인 프롬프트: concepts, student, hint, report + `prompts_test.ts`)
 - `supabase/functions/schools/index.ts` — NEIS 학교 검색 (구현됨)
 - `supabase/functions/materials/` — 수업 자료 처리 (구현됨, `text.ts`는 순수 함수 + `text_test.ts`)
-- `supabase/functions/{sessions,shorts,creatomate-webhook}/index.ts` — 현재 501 stub
+- `supabase/functions/sessions/` — 가르치기 라이브·리포트 (구현됨: `index.ts` 라우터 + start/hint, `turn.ts`, `report.ts`(end/report), `context.ts`)
+- `supabase/functions/{shorts,creatomate-webhook}/index.ts` — 현재 501 stub
 - `supabase/migrations/` — 마이그레이션 (확장, profiles)
 - `docs/` — 기획서, API 명세, DB 스키마
 

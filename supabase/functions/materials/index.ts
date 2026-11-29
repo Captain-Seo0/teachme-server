@@ -4,8 +4,9 @@
 //
 // Starts processing every `pending` / `failed` material of the lesson and returns 202 right away.
 // The job runs in the background (EdgeRuntime.waitUntil):
-//   download file → text (PDF text layer, else OCR with a vision model)
-//   → keep only the page range written in `note` → ~800-char chunks → embeddings → material_chunks
+//   file → the model reads it (PDF via OpenAI Files, image via a signed URL; nothing is parsed here
+//   because Edge Functions only get ~2s of CPU) → keep the page range written in `note`
+//   → ~800-char chunks → embeddings → material_chunks
 //   → key concepts for the whole lesson → material_concepts
 // Progress is `lesson_materials.processing_status` (pending → processing → done | failed).
 // The app reads that column directly (RLS) to show progress.
@@ -17,22 +18,16 @@ import { AppError, jsonResponse, withErrorHandling } from "../_shared/errors.ts"
 import { extractConcepts } from "../_shared/prompts/concepts.ts";
 import { createAdminClient, createUserClient } from "../_shared/supabase.ts";
 
-import {
-  chunkPages,
-  filterPages,
-  MIN_TEXT_LAYER_CHARS,
-  type PageText,
-  parsePageRange,
-  readPdfTextLayer,
-  totalChars,
-} from "./text.ts";
+import { chunkPages, filterPages, parsePageRange } from "./text.ts";
 
 declare const EdgeRuntime: { waitUntil(promise: Promise<unknown>): void } | undefined;
 
 const BUCKET = "lesson-materials";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-/** OCR sends the whole file to the model; larger scans are rejected with a clear error. */
-const MAX_OCR_BYTES = 20 * 1024 * 1024;
+/** OpenAI file input limit for PDFs. */
+const MAX_READ_BYTES = 32 * 1024 * 1024;
+/** A job killed by the runtime leaves `processing` behind; after this long it is retried. */
+const STALE_PROCESSING_MS = 5 * 60 * 1000;
 
 type MaterialRow = {
   id: string;
@@ -43,6 +38,7 @@ type MaterialRow = {
   mime_type: "application/pdf" | "image/png" | "image/jpeg";
   note: string | null;
   processing_status: "pending" | "processing" | "done" | "failed";
+  created_at: string;
 };
 
 Deno.serve(withErrorHandling(async (req) => {
@@ -69,13 +65,15 @@ Deno.serve(withErrorHandling(async (req) => {
 
   const { data: materials, error: materialsError } = await userClient
     .from("lesson_materials")
-    .select("id, lesson_id, user_id, file_path, file_name, mime_type, note, processing_status")
+    .select("id, lesson_id, user_id, file_path, file_name, mime_type, note, processing_status, created_at")
     .eq("lesson_id", lessonId)
     .order("created_at");
   if (materialsError) throw materialsError;
 
   const rows = (materials ?? []) as MaterialRow[];
-  const todo = rows.filter((m) => m.processing_status === "pending" || m.processing_status === "failed");
+  const stale = (m: MaterialRow) =>
+    m.processing_status === "processing" && Date.now() - Date.parse(m.created_at) > STALE_PROCESSING_MS;
+  const todo = rows.filter((m) => m.processing_status === "pending" || m.processing_status === "failed" || stale(m));
 
   if (todo.length === 0) {
     return jsonResponse({ lesson_id: lessonId, started: false, materials: statusList(rows) });
@@ -139,25 +137,20 @@ async function processLesson(
 async function processMaterial(admin: SupabaseClient, material: MaterialRow): Promise<void> {
   const { data: file, error } = await admin.storage.from(BUCKET).download(material.file_path);
   if (error || !file) throw new AppError(502, "download_failed", "Could not read the uploaded file");
-  const bytes = new Uint8Array(await file.arrayBuffer());
-
-  let pages: PageText[] = [];
-  if (material.mime_type === "application/pdf") {
-    try {
-      pages = await readPdfTextLayer(bytes);
-    } catch (err) {
-      console.warn(`materials: text layer failed for ${material.id}`, err);
-    }
-  }
-  if (totalChars(pages) < MIN_TEXT_LAYER_CHARS) {
-    // Image, or a scanned PDF without a text layer.
-    if (bytes.byteLength > MAX_OCR_BYTES) {
-      throw new AppError(413, "scan_too_large", "Scanned files over 20MB cannot be read. Upload a text PDF");
-    }
-    pages = await ai.ocr({ bytes, mimeType: material.mime_type, fileName: material.file_name });
+  if (file.size > MAX_READ_BYTES) {
+    throw new AppError(413, "file_too_large", "Files over 32MB cannot be read. Split the PDF or set a page range");
   }
 
-  const chunks = chunkPages(filterPages(pages, parsePageRange(material.note)));
+  let url: string | undefined;
+  if (material.mime_type !== "application/pdf") {
+    const signed = await admin.storage.from(BUCKET).createSignedUrl(material.file_path, 10 * 60);
+    if (signed.error || !signed.data) throw new AppError(502, "download_failed", "Could not read the uploaded file");
+    url = signed.data.signedUrl;
+  }
+
+  const range = parsePageRange(material.note);
+  const pages = await ai.ocr({ file, mimeType: material.mime_type, fileName: material.file_name, url, pageRange: range });
+  const chunks = chunkPages(filterPages(pages, range));
   if (chunks.length === 0) throw new AppError(422, "no_text", "No readable text in this file");
 
   const embeddings = await ai.embed(chunks.map((c) => c.content));

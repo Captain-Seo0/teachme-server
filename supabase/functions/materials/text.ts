@@ -1,7 +1,5 @@
-// Pure helpers for material processing: page ranges, chunking, PDF text layer.
+// Pure helpers for material processing: page ranges and chunking.
 // No network or Supabase access here so they can be unit tested (text_test.ts).
-
-import { extractText, getDocumentProxy } from "npm:unpdf@2";
 
 export interface PageText {
   page: number;
@@ -18,8 +16,6 @@ export const CHUNK_TARGET_CHARS = 800;
 export const CHUNK_MAX_CHARS = 1200;
 /** Per material. Very long materials are cut here to keep one job within the time limit. */
 export const MAX_CHUNKS_PER_MATERIAL = 300;
-/** Below this many characters in total, a PDF is treated as scanned and sent to OCR. */
-export const MIN_TEXT_LAYER_CHARS = 200;
 
 /**
  * Reads a page range from the material note, e.g.
@@ -99,15 +95,4 @@ function splitPieces(text: string): string[] {
     if (buf) out.push(buf);
   }
   return out;
-}
-
-/** Text layer of a PDF, one entry per page (1-based). Empty strings for image-only pages. */
-export async function readPdfTextLayer(bytes: Uint8Array): Promise<PageText[]> {
-  const pdf = await getDocumentProxy(bytes);
-  const { text } = await extractText(pdf, { mergePages: false });
-  return text.map((t, i) => ({ page: i + 1, text: normalizeText(t) }));
-}
-
-export function totalChars(pages: PageText[]): number {
-  return pages.reduce((n, p) => n + p.text.length, 0);
 }
