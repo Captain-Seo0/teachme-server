@@ -42,7 +42,7 @@
 - `supabase/functions/schools/index.ts` — NEIS 학교 검색 (구현됨)
 - `supabase/functions/materials/` — 수업 자료 처리 (구현됨, `text.ts`는 순수 함수 + `text_test.ts`)
 - `supabase/functions/sessions/` — 가르치기 라이브·리포트 (구현됨: `index.ts` 라우터 + start/hint, `turn.ts`, `report.ts`(end/report), `context.ts`)
-- `supabase/functions/{shorts,creatomate-webhook}/index.ts` — 현재 501 stub
+- `supabase/functions/shorts/` — 하이라이트 숏폼 (구현됨: `index.ts`, `highlight.ts`(LLM 선택), `timeline.ts`(순수 함수) + `timeline_check.mjs`), `creatomate-webhook/` — 렌더 완료 수신
 - `supabase/migrations/` — 마이그레이션 (확장, profiles)
 - `docs/` — 기획서, API 명세, DB 스키마
 
