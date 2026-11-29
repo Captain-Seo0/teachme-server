@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import {
   AI_LABEL,
   ASSET_FILES,
+  BUBBLE,
+  bubbleTextFor,
   buildRenderRequest,
+  lineBefore,
   pickWindows,
   toClips,
   totalDuration,
@@ -69,5 +72,31 @@ assert.equal(bg.length, 1, "exactly one background image");
 assert.equal(bg[0].width, "100%");
 assert.equal(bg[0].height, "100%");
 assert.equal(totalDuration([{ durationSec: 0.1 }, { durationSec: 0.2 }]), 0.3);
+
+// student lines: the bubble shows the latest question before each teacher clip
+const students = [{ id: 2, text: "q1" }, { id: 7, text: "q2" }];
+assert.equal(lineBefore({ id: 1 }, students), null);
+assert.equal(lineBefore({ id: 3 }, students).text, "q1");
+assert.equal(lineBefore({ id: 9 }, students).text, "q2");
+assert.equal(bubbleTextFor("  짧은   질문 "), "짧은 질문");
+const long = bubbleTextFor("가나다 ".repeat(40));
+assert.ok(long.length <= 71 && long.endsWith("…"), `bubble too long: ${long.length}`);
+
+// the same question spans consecutive clips; a new question starts a new bubble
+const withBubbles = buildRenderRequest({
+  clips: [
+    { text: "a", durationSec: 5, audioUrl: "u1", bubble: "q1" },
+    { text: "b", durationSec: 6, audioUrl: "u2", bubble: "q1" },
+    { text: "c", durationSec: 4, audioUrl: "u3", bubble: "q2" },
+    { text: "d", durationSec: 3, audioUrl: "u4", bubble: null },
+  ],
+  assetsBaseUrl: "https://x/p",
+  student: "dapdapi",
+  subjectName: "수학",
+  webhookUrl: "w",
+  metadata: "m",
+});
+const bubbleEls = withBubbles.source.elements.filter((e) => e.type === "text" && e.x === BUBBLE.x);
+assert.deepEqual(bubbleEls.map((b) => [b.text, b.time, b.duration]), [["q1", 0, 11], ["q2", 11, 4]]);
 
 console.log("timeline: ok");

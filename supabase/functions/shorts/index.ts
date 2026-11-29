@@ -17,9 +17,12 @@ import { createAdminClient, createUserClient } from "../_shared/supabase.ts";
 import { chooseHighlight } from "./highlight.ts";
 import {
   type AiStudent,
+  bubbleTextFor,
   buildRenderRequest,
+  lineBefore,
   MIN_TOTAL_SEC,
   pickWindows,
+  type StudentLine,
   toClips,
   totalDuration,
   type UtteranceRow,
@@ -113,16 +116,20 @@ async function handleCreate(req: Request): Promise<Response> {
   const [utterances, solved] = await Promise.all([
     admin
       .from("lesson_utterances")
-      .select("id, text, start_sec, end_sec, audio_path")
+      .select("id, speaker, text, start_sec, end_sec, audio_path")
       .eq("lesson_id", lessonId)
-      .eq("speaker", "teacher")
       .order("id", { ascending: true }),
     admin.from("lesson_questions").select("asked_at_sec").eq("lesson_id", lessonId).eq("result", "solved"),
   ]);
   if (utterances.error) throw utterances.error;
   if (solved.error) throw solved.error;
 
-  const clips = toClips((utterances.data ?? []) as UtteranceRow[]);
+  const rows = (utterances.data ?? []) as (UtteranceRow & { speaker: "teacher" | "student" })[];
+  // The teacher's recordings become the video; the AI student's lines become speech-bubble text.
+  const clips = toClips(rows.filter((r) => r.speaker === "teacher"));
+  const students: StudentLine[] = rows
+    .filter((r) => r.speaker === "student" && r.text.trim())
+    .map((r) => ({ id: r.id, text: r.text }));
   const windows = pickWindows(
     clips,
     target,
@@ -187,7 +194,15 @@ async function handleCreate(req: Request): Promise<Response> {
     }
     const playable = chosen
       .filter((c) => urlByPath.has(c.audioPath))
-      .map((c) => ({ text: c.text, durationSec: c.durationSec, audioUrl: urlByPath.get(c.audioPath)! }));
+      .map((c) => {
+        const line = lineBefore(c, students);
+        return {
+          text: c.text,
+          durationSec: c.durationSec,
+          audioUrl: urlByPath.get(c.audioPath)!,
+          bubble: line ? bubbleTextFor(line.text) : null,
+        };
+      });
     if (totalDuration(playable) < MIN_TOTAL_SEC) {
       await fail("audio_unavailable");
       throw new AppError(422, "no_highlight_found", "The recordings for this highlight are not available");

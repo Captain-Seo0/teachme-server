@@ -50,6 +50,36 @@ export function toClips(rows: UtteranceRow[]): Clip[] {
   return clips;
 }
 
+/** A line the AI student said (shown as text in the speech bubble; there is no recording). */
+export interface StudentLine {
+  id: number;
+  text: string;
+}
+
+const MAX_BUBBLE_CHARS = 70;
+
+/** One short line for the bubble: whitespace collapsed, cut at a word boundary with an ellipsis. */
+export function bubbleTextFor(text: string, max = MAX_BUBBLE_CHARS): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
+}
+
+/**
+ * The student line a clip answers: the latest student line before it in the conversation
+ * (`students` sorted by id). Null when the student has not spoken yet.
+ */
+export function lineBefore(clip: { id: number }, students: StudentLine[]): StudentLine | null {
+  let found: StudentLine | null = null;
+  for (const line of students) {
+    if (line.id < clip.id) found = line;
+    else break;
+  }
+  return found;
+}
+
 /**
  * Windows of consecutive clips whose total length is close to `targetSec`.
  * An explanation that came right before a question the student then got right ("solved")
@@ -112,7 +142,7 @@ export type AiStudent = "dapdapi" | "chorongi" | "ttokttogi" | "kkanjogi";
 
 export interface RenderInput {
   /** Clips in play order with a ready-to-fetch audio URL. */
-  clips: { text: string; durationSec: number; audioUrl: string }[];
+  clips: { text: string; durationSec: number; audioUrl: string; bubble?: string | null }[];
   /** Public URL prefix of the `shorts-assets` bucket (no trailing slash). */
   assetsBaseUrl: string;
   student: AiStudent;
@@ -123,6 +153,12 @@ export interface RenderInput {
 
 export const CANVAS = { width: 1080, height: 1920, frameRate: 30 } as const;
 export const AI_LABEL = "AI로 자동 생성됨";
+
+/**
+ * Where the AI student's text goes: inside the empty speech bubble drawn in the student image.
+ * Percent of the 1080x1920 canvas. First guess, tune after a real render (it depends on the art).
+ */
+export const BUBBLE = { x: "62%", y: "33%", width: "32%", height: "9%" } as const;
 
 /**
  * Files expected in the public `shorts-assets` bucket.
@@ -177,8 +213,15 @@ export function buildRenderRequest(input: RenderInput) {
     },
   ];
 
+  const bubbles: { text: string; start: number; end: number }[] = [];
   let t = 0;
   for (const clip of input.clips) {
+    if (clip.bubble) {
+      const last = bubbles[bubbles.length - 1];
+      // The same question stays on screen while the teacher keeps answering it.
+      if (last && last.text === clip.bubble && last.end === t) last.end = Math.round((t + clip.durationSec) * 100) / 100;
+      else bubbles.push({ text: clip.bubble, start: t, end: Math.round((t + clip.durationSec) * 100) / 100 });
+    }
     elements.push({ type: "audio", source: clip.audioUrl, time: t, duration: clip.durationSec });
     elements.push({
       type: "text",
@@ -198,6 +241,26 @@ export function buildRenderRequest(input: RenderInput) {
       stroke_width: "0.5 vmin",
     });
     t = Math.round((t + clip.durationSec) * 100) / 100;
+  }
+
+  for (const b of bubbles) {
+    elements.push({
+      type: "text",
+      text: b.text,
+      time: b.start,
+      duration: Math.round((b.end - b.start) * 100) / 100,
+      x: BUBBLE.x,
+      y: BUBBLE.y,
+      width: BUBBLE.width,
+      height: BUBBLE.height,
+      x_alignment: "50%",
+      y_alignment: "50%",
+      font_family: "Noto Sans KR",
+      font_weight: "700",
+      font_size_maximum: "3.2 vmin",
+      font_size_minimum: "1.8 vmin",
+      fill_color: "#333333",
+    });
   }
 
   return {

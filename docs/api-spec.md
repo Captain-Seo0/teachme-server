@@ -393,7 +393,7 @@ AI 학생이 먼저 말을 건다. 앱이 호출 시점을 정한다(카운트�
 - `target_duration_sec`: 30~60 정수, 생략하면 45.
 - 수업이 `ended`이고 리포트가 `done`이어야 한다.
 - 선별: 녹음이 있는 선생님(사용자) 발화를 이어 붙여 목표 길이 ±5초 구간 후보를 만들고(맞힌 질문 직전 설명을 우선), LLM이 가장 설명이 잘 된 후보와 제목을 고른다. LLM이 실패하면 첫 후보를 쓴다.
-- 영상에는 과목명, AI 학생, 발화별 자막, "AI로 자동 생성됨" 문구가 들어간다.
+- 영상에는 과목명, AI 학생, "AI로 자동 생성됨" 문구가 들어간다. 선생님(사용자) 설명은 음성과 아래쪽 자막으로, AI 학생의 질문은 말풍선 안 글씨로 나온다. 말풍선은 그 질문에 답하는 구간 내내 떠 있고, 70자를 넘으면 줄여서 `…`로 끝낸다.
 
 **202**
 
@@ -449,4 +449,4 @@ Creatomate가 렌더 성공·실패 때 호출한다. 사용자 JWT가 없어 `v
 
 - Secrets: `CREATOMATE_API_KEY`, `CREATOMATE_WEBHOOK_SECRET`(임의의 긴 문자열)
 - 공개 버킷 `shorts-assets`(마이그레이션 `20261205000000`)에 이미지 업로드: `classroom-bg.png`(칠판·선반·바닥이 합쳐진 9:16 배경 한 장, 1080×1920 권장), `dapdapi-full.png`, `chorongi-full.png`, `ttokttogi-full.png`, `kkanjogi-full.png`
-- 영상 레이아웃(위치·글꼴·크기)은 `supabase/functions/shorts/timeline.ts`의 `buildRenderRequest`에 있다.
+- 영상 레이아웃(위치·글꼴·크기)은 `supabase/functions/shorts/timeline.ts`의 `buildRenderRequest`와 `BUBBLE`(말풍선 글씨 자리)에 있다. 말풍선 그림은 AI 학생 이미지에 들어 있어야 한다.
