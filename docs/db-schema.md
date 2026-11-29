@@ -355,6 +355,9 @@ AI 분석 리포트(비동기 job, 수업당 1개).
 
 다른 사용자의 공개 프로필: `id`, `nickname`, `avatar`, `avatar_url`, `school_name`. `authenticated`만 select 가능. 뷰 소유자 권한으로 실행되어 `profiles`의 본인 행 RLS를 우회한다(노출 컬럼은 위 5개뿐).
 
+- **읽기 전용**: `authenticated`에는 SELECT만 있다. `20261205200000_restrict_public_profiles_grants.sql` 이전에는 Supabase 기본 권한 때문에 INSERT/UPDATE/DELETE 등도 열려 있어, 단순 뷰의 자동 갱신으로 다른 사용자의 `profiles`를 바꿀 수 있었다. anon·public 권한은 없다.
+- **`school_name` 공개**: 로그인한 모든 사용자에게 `school_name`이 노출된다. 앱의 프로필 편집 화면에는 "학교 공개" 토글(`school_public`)이 있지만 아직 서버에 저장되지 않으므로 이 뷰는 그 값을 따르지 않는다. 토글을 지원하려면 `profiles`에 공개 여부 컬럼을 추가하고 뷰에서 `school_name`을 가려야 한다.
+
 ## Storage
 
 ### `avatars` 버킷 (프로필 사진)
