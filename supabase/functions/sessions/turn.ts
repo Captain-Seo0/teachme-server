@@ -5,6 +5,7 @@ import { AppError, jsonResponse } from "../_shared/errors.ts";
 import { generateStudentTurn } from "../_shared/prompts/student.ts";
 
 import { conceptNames, loadLesson, PLANNED_QUESTIONS, requireLessonId, searchEvidence } from "./context.ts";
+import { buildSttPrompt, cleanTranscript, shouldSkipAudio } from "./speech.ts";
 
 const AUDIO_BUCKET = "lesson-audio";
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
@@ -62,6 +63,15 @@ async function readInput(req: Request): Promise<Input> {
   };
 }
 
+/**
+ * Nothing usable was heard (silence, noise, an STT hallucination). Nothing is saved and the AI
+ * student does not react. The shape is the old `retry` response plus `ignored: true`, so existing
+ * clients keep working; clients may use `ignored` to skip the "say it again" toast.
+ */
+function ignoredResponse(): Response {
+  return jsonResponse({ transcript: "", ignored: true, event: { type: "retry" } });
+}
+
 export async function handleTurn(req: Request): Promise<Response> {
   const input = await readInput(req);
   const { lesson, admin } = await loadLesson(req, input.lessonId);
@@ -74,20 +84,36 @@ export async function handleTurn(req: Request): Promise<Response> {
     if (input.audio.size > MAX_AUDIO_BYTES) throw new AppError(413, "audio_too_large", "Audio must be 25MB or less");
     const mime = (input.audio.type || "audio/m4a").split(";")[0];
     const ext = AUDIO_EXT[mime] ?? "m4a";
+    // Too short / too small to hold speech: no STT, no upload, nothing saved.
+    if (shouldSkipAudio({ sizeBytes: input.audio.size, startSec: input.startSec, endSec: input.endSec })) {
+      console.info("sessions: audio skipped (too short)", { bytes: input.audio.size, sec: input.endSec - input.startSec });
+      return ignoredResponse();
+    }
+
     const path = `${lesson.user_id}/${lesson.id}/${String(input.startSec).padStart(5, "0")}.${ext}`;
-    const concepts = await conceptNames(admin, lesson.id);
-    const [stt, upload] = await Promise.all([
-      ai.transcribe(input.audio, { fileName: `speech.${ext}`, prompt: [lesson.subject_name, ...concepts].join(", ") }),
-      admin.storage.from(AUDIO_BUCKET).upload(path, input.audio, { contentType: mime, upsert: true }),
-    ]);
+    const prompt = buildSttPrompt(lesson.subject_name, await conceptNames(admin, lesson.id));
+    const stt = await ai.transcribe(input.audio, { fileName: `speech.${ext}`, prompt });
+    const cleaned = cleanTranscript(stt, prompt);
+    if (cleaned.dropped) {
+      // Metrics only, never the text itself (it is the user's speech).
+      console.info("sessions: transcript ignored", {
+        reason: cleaned.dropped,
+        segments: stt.segments.map((s) => ({
+          noSpeech: s.noSpeechProb,
+          logprob: s.avgLogprob,
+          compression: s.compressionRatio,
+        })),
+      });
+      return ignoredResponse();
+    }
+    text = cleaned.text;
+
+    // Upload only for real speech, so ignored chunks leave no orphan file.
+    const upload = await admin.storage.from(AUDIO_BUCKET).upload(path, input.audio, { contentType: mime, upsert: true });
     if (upload.error) console.warn("sessions: audio upload failed", upload.error.message);
     else audioPath = path;
-    text = stt.text;
   }
-  if (!text) {
-    // REQ-22: nothing recognized → the app asks the user to say it again.
-    return jsonResponse({ transcript: "", event: { type: "retry" } });
-  }
+  if (!text) return ignoredResponse();
 
   // ---- this explanation answers the latest pending question, if any ----
   const { data: pending } = await admin
