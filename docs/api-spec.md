@@ -20,8 +20,8 @@
 | `feed` | 구현됨 (티치톡 피드) |
 | `materials` | 구현됨 |
 | `sessions` | 구현됨 |
-| `shorts` | 미구현 (501) |
-| `creatomate-webhook` | 미구현 (501) |
+| `shorts` | 구현됨 (하이라이트 숏폼 생성) |
+| `creatomate-webhook` | 구현됨 (렌더 완료 수신) |
 
 ---
 
@@ -375,3 +375,78 @@ AI 학생이 먼저 말을 건다. 앱이 호출 시점을 정한다(카운트�
 | 413 | `audio_too_large` | 음성 25MB 초과 |
 | 502 | `ai_error` / `ai_timeout` / `ai_rate_limited` / `ai_bad_response` | OpenAI 오류 |
 | 500 | `server_misconfigured` | `OPENAI_API_KEY` 미설정 |
+
+---
+
+## `shorts` — 하이라이트 숏폼 생성 (비동기 job)
+
+끝난 수업의 설명 구간을 골라 Creatomate로 세로 영상(1080×1920, mp4)을 만든다. 수업당 1개. 완성되면 `creatomate-webhook`이 영상을 `shortforms` 버킷에 저장하고 `ready`로 바꿔 티치톡 피드에 올라간다.
+
+흐름: `selecting`(구간 선별) → `rendering`(Creatomate 렌더) → `ready` | `failed`
+
+### `POST /shorts`
+
+```json
+{ "lesson_id": "uuid", "target_duration_sec": 45 }
+```
+
+- `target_duration_sec`: 30~60 정수, 생략하면 45.
+- 수업이 `ended`이고 리포트가 `done`이어야 한다.
+- 선별: 녹음이 있는 선생님(사용자) 발화를 이어 붙여 목표 길이 ±5초 구간 후보를 만들고(맞힌 질문 직전 설명을 우선), LLM이 가장 설명이 잘 된 후보와 제목을 고른다. LLM이 실패하면 첫 후보를 쓴다.
+- 영상에는 과목명, AI 학생, 발화별 자막, "AI로 자동 생성됨" 문구가 들어간다.
+
+**202**
+
+```json
+{
+  "shortform": {
+    "id": "uuid",
+    "lesson_id": "uuid",
+    "status": "rendering",
+    "ai_generated": true,
+    "title": "삼투 현상을 이렇게 이해했어요",
+    "duration_sec": 44,
+    "created_at": "2026-11-29T05:40:00Z"
+  },
+  "poll_after_ms": 5000
+}
+```
+
+| status | code | 상황 |
+| --- | --- | --- |
+| 400 | `invalid_request` / `invalid_lesson_id` / `validation_error` | 본문 형식 오류, `lesson_id`가 uuid가 아님, `target_duration_sec` 범위 밖 |
+| 401 | — | 로그인하지 않음 |
+| 404 | `lesson_not_found` | 없는 수업이거나 다른 사용자의 수업 |
+| 405 | `method_not_allowed` | POST, GET 외 메서드 |
+| 409 | `lesson_not_ended` | 아직 끝나지 않은 수업 |
+| 409 | `student_not_selected` | 수업에 `ai_student`가 없음 |
+| 409 | `report_not_ready` | 리포트가 `done`이 아님 |
+| 409 | `shortform_already_exists` | 이미 숏폼이 있음 (`details.shortform_id`). `failed`면 같은 요청으로 다시 만들 수 있다 |
+| 422 | `no_highlight_found` | 녹음된 설명이 15초 미만이거나 음성 파일을 쓸 수 없음 |
+| 500 | `server_misconfigured` | `CREATOMATE_API_KEY` / `CREATOMATE_WEBHOOK_SECRET` 미설정 |
+| 502 | `render_request_failed` | Creatomate 요청 실패 |
+
+### `GET /shorts?lesson_id=uuid`
+
+본인 수업의 숏폼 진행 상태. 없으면 `{ "shortform": null }`.
+
+```json
+{
+  "shortform": {
+    "id": "uuid", "lesson_id": "uuid", "status": "rendering",
+    "title": "…", "duration_sec": 44, "error_code": null, "published_at": null
+  }
+}
+```
+
+`error_code`: `render_failed`(Creatomate 렌더 실패), `store_failed`(영상 저장 실패), `audio_unavailable`, `render_request_failed`.
+
+### `creatomate-webhook`
+
+Creatomate가 렌더 성공·실패 때 호출한다. 사용자 JWT가 없어 `verify_jwt = false`이고, 웹훅 주소의 `?token=`(= `CREATOMATE_WEBHOOK_SECRET`)으로 인증한다. 본문은 믿지 않고 렌더 ID로 Creatomate에서 상태를 다시 읽는다. 성공하면 `{user_id}/{shortform_id}.mp4`(+ `.jpg` 썸네일)를 `shortforms` 버킷에 복사하고 `status = ready`, `published_at`을 채운다.
+
+### 준비물
+
+- Secrets: `CREATOMATE_API_KEY`, `CREATOMATE_WEBHOOK_SECRET`(임의의 긴 문자열)
+- 공개 버킷 `shorts-assets`(마이그레이션 `20261205000000`)에 이미지 업로드: `chalkboard.png`, `classroom-floor.png`, `dapdapi-full.png`, `chorongi-full.png`, `ttokttogi-full.png`, `kkanjogi-full.png`
+- 영상 레이아웃(위치·글꼴·크기)은 `supabase/functions/shorts/timeline.ts`의 `buildRenderRequest`에 있다.
