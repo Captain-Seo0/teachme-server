@@ -266,7 +266,16 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 | `listening` | 듣는 중 (설명이 짧거나 물어볼 게 없음) | 말풍선 없음 |
 | `question` | 새 질문 | "선생님 저 질문 있어요!" → 질문 |
 | `understood` | 대기 중인 질문이 풀림 (`text`에 리액션) | "아하! 이해했어요" |
-| `retry` | 음성 인식 결과가 비었음 (REQ-22) | "다시 말해 주세요" 안내 |
+| `retry` | 음성 인식 결과가 비었음 (REQ-22). 응답에 `"ignored": true`가 함께 오면 아래 "무시된 조각" | "다시 말해 주세요" 안내 |
+
+**무시된 조각** — 응답 `200`: `{ "transcript": "", "ignored": true, "event": { "type": "retry" } }`
+
+- 서버가 말소리가 없다고 판단한 조각이다. `lesson_utterances`에 저장하지 않고, 음성 파일도 올리지 않으며, AI 학생도 반응하지 않고, `my_answer`에도 붙지 않는다.
+- 판단 기준(앞에서부터 하나라도 해당하면 무시):
+  1. 녹음이 4KB 미만이거나 `end_sec - start_sec`가 1초 미만이면 STT를 호출하지 않는다.
+  2. STT 신뢰도가 낮은 구간은 버린다. `whisper-1`이면 `no_speech_prob > 0.6`이고 `avg_logprob < -1.0`인 구간(또는 `compression_ratio > 2.4`), `gpt-4o-*-transcribe`이면 토큰 평균 `logprob < -1.0`.
+  3. 인식 결과가 STT에 준 `prompt`(과목 + 핵심 개념 4개 이내)를 그대로 되풀이한 것이면 버린다.
+- 기존 앱은 `event.type = retry`만 보므로 그대로 동작한다. 앱은 `ignored`가 `true`이면 "다시 말해 주세요" 안내를 띄우지 않고 조용히 넘어가는 것이 좋다(무음 조각마다 안내가 뜨는 것을 막는다).
 
 - 음성은 `lesson-audio/{user_id}/{lesson_id}/{start_sec}.{ext}`에 저장되고 `lesson_utterances.audio_path`에 남는다(숏폼용).
 - 이 설명은 가장 최근 `pending` 질문의 답으로 `my_answer`에 이어 붙는다.
