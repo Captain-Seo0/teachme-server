@@ -42,6 +42,15 @@
 | `live` | 가르치기 진행 중 |
 | `ended` | 종료 |
 
+### `utterance_speaker` · `question_result` · `lesson_report_status` · `memo_mode`
+
+| enum | 값 |
+| --- | --- |
+| `utterance_speaker` | `teacher`(사용자) · `student`(AI 학생) |
+| `question_result` | `pending`(답 대기) · `solved` · `blocked`(막힘) |
+| `lesson_report_status` | `pending` · `processing` · `done` · `failed` (비동기 job 규약). 신고용 `report_status`와 다름 |
+| `memo_mode` | `handwriting` · `keyboard` |
+
 ### `material_status` (수업 자료 처리 상태)
 
 `pending` · `processing` · `done` · `failed` (비동기 job 규약과 동일)
@@ -138,6 +147,10 @@
 | `subject_name` | text | not null, 1~50자, 앞뒤 공백 불가 (`lessons_subject_name_check`) | 과목명 (자유 텍스트) |
 | `ai_student` | `ai_student` | null 허용 | 선택한 AI 학생. 선택 전에는 null |
 | `status` | `lesson_status` | not null, default `setup` | 수업 상태 |
+| `started_at` | timestamptz | null 허용 | 라이브 시작 시각 (`sessions/start`) |
+| `ended_at` | timestamptz | null 허용 | 종료 시각 (`sessions/end`) |
+| `duration_sec` | integer | null 허용, 0 이상 | 수업 시간(초). 리포트 "1:32:48" |
+| `used_hint` | boolean | not null, default `false` | 힌트 사용 여부 |
 | `created_at` | timestamptz | not null, default `now()` | |
 | `updated_at` | timestamptz | not null, default `now()` | update 트리거(`set_updated_at`)로 갱신 |
 
@@ -160,6 +173,7 @@
 | `size_bytes` | bigint | not null, 1 ~ 52,428,800 (50MB) | 파일 크기 |
 | `note` | text | null 허용, 최대 200자 | 자료마다 쓰는 범위 메모 (예: "자료구조 PPT 105P ~ 118P") |
 | `processing_status` | `material_status` | not null, default `pending` | 처리 상태 |
+| `processing_error` | text | null 허용 | `failed`일 때 이유 (`materials` 함수가 기록) |
 | `created_at` | timestamptz | not null, default `now()` | |
 
 **인덱스**: `lesson_materials_lesson_id_idx` (`lesson_id`), `lesson_materials_user_id_idx` (`user_id`).
@@ -180,6 +194,119 @@
 | delete | `user_id = auth.uid()` |
 
 - `processing_status`는 서버(Edge Function)가 갱신하는 값이지만, 현재 RLS는 컬럼 단위로 막지 않는다. 필요하면 이후 마이그레이션에서 제한한다.
+
+### `material_chunks`
+
+수업 자료에서 뽑은 글 조각과 임베딩. `materials` 함수가 service role로 쓰고, 앱은 읽기만 한다(수업 중 교재 보기).
+
+| 컬럼 | 타입 | 제약 | 설명 |
+| --- | --- | --- | --- |
+| `id` | bigint | PK, identity | |
+| `material_id` | uuid | not null, `lesson_materials(id)` 참조, on delete cascade | 원본 자료 |
+| `lesson_id` | uuid | not null, `lessons(id)` 참조, on delete cascade | 수업 단위 검색용 |
+| `user_id` | uuid | not null, `auth.users(id)` 참조, on delete cascade | 소유자 |
+| `page` | integer | not null, 1 이상 | 원본 쪽 번호 |
+| `chunk_index` | integer | not null, `(material_id, chunk_index)` 유니크 | 자료 안 순서 |
+| `content` | text | not null, 1~4000자 | 글 조각 (약 800자) |
+| `embedding` | `extensions.vector(1536)` | null 허용 | `text-embedding-3-small` 임베딩 |
+| `created_at` | timestamptz | not null, default `now()` | |
+
+**인덱스**: `material_chunks_lesson_id_idx` (`lesson_id`, `page`, `chunk_index`), `material_chunks_embedding_idx` (hnsw, cosine).
+
+**RLS**: select만 `user_id = auth.uid()`. insert/update/delete 정책 없음 → 앱은 쓰기 불가(service role만).
+
+### `material_concepts`
+
+수업 자료의 핵심 개념(최대 12개). 리포트가 개념마다 정확·모호·누락·오개념을 판정하는 기준.
+
+| 컬럼 | 타입 | 제약 | 설명 |
+| --- | --- | --- | --- |
+| `id` | uuid | PK | |
+| `lesson_id` | uuid | not null, `lessons(id)` 참조, on delete cascade | |
+| `material_id` | uuid | null 허용, `lesson_materials(id)` 참조 | 현재는 수업 단위로 뽑아 null |
+| `user_id` | uuid | not null | 소유자 |
+| `name` | text | not null, 1~100자 | 개념명 |
+| `definition` | text | not null | 자료 기준 정의 |
+| `source_text` | text | null 허용 | 근거 문장 인용 |
+| `page` | integer | null 허용 | 근거 쪽 |
+| `sort_order` | integer | not null, default 0 | 중요도 순서 |
+| `created_at` | timestamptz | not null, default `now()` | |
+
+**RLS**: select만 `user_id = auth.uid()`. 쓰기는 service role만.
+
+### `lesson_questions`
+
+AI 학생 질문 1개 = 1행 = 리포트 질문 타임라인 한 칸. `sessions` 함수만 쓴다.
+
+| 컬럼 | 타입 | 제약 | 설명 |
+| --- | --- | --- | --- |
+| `id` | uuid | PK | |
+| `lesson_id` | uuid | not null, `lessons(id)` cascade, `(lesson_id, seq)` 유니크 | |
+| `user_id` | uuid | not null | 소유자 |
+| `seq` | integer | not null, 1 이상 | 질문 순서 (최대 12) |
+| `text` | text | not null | 질문 |
+| `concept` | text | null 허용 | 겨냥한 개념 |
+| `asked_at_sec` | integer | not null, 0 이상 | 수업 시작 기준 초 |
+| `result` | `question_result` | not null, default `pending` | 리포트 생성 시 `solved`/`blocked`로 확정 |
+| `my_answer` | text | null 허용 | 사용자 답 (수업 중엔 원문, 리포트 후엔 요약) |
+| `hint_used` | boolean | not null, default `false` | |
+| `created_at` | timestamptz | not null, default `now()` | |
+
+**RLS**: select만 본인. 쓰기는 service role.
+
+### `lesson_utterances`
+
+수업 대화 전체(사용자 STT + AI 학생 대사). 리포트와 숏폼의 원본. `sessions` 함수만 쓴다.
+
+| 컬럼 | 타입 | 제약 | 설명 |
+| --- | --- | --- | --- |
+| `id` | bigint | PK, identity | 발화 순서 |
+| `lesson_id` | uuid | not null, cascade | |
+| `user_id` | uuid | not null | |
+| `speaker` | `utterance_speaker` | not null | |
+| `text` | text | not null | |
+| `start_sec` | integer | not null, 0 이상 | 수업 시작 기준 초 |
+| `end_sec` | integer | null 허용 | |
+| `question_id` | uuid | null 허용, `lesson_questions(id)` set null | 이 발화가 답한/만든 질문 |
+| `audio_path` | text | null 허용 | `lesson-audio` 버킷 경로 |
+| `created_at` | timestamptz | not null | |
+
+**인덱스**: `lesson_utterances_lesson_id_idx` (`lesson_id`, `id`). **RLS**: select만 본인.
+
+### `lesson_memos`
+
+수업당 메모 1개(REQ-30). 앱이 직접 저장한다.
+
+| 컬럼 | 타입 | 제약 | 설명 |
+| --- | --- | --- | --- |
+| `lesson_id` | uuid | PK, `lessons(id)` cascade | |
+| `user_id` | uuid | not null | |
+| `mode` | `memo_mode` | not null, default `handwriting` | 마지막으로 쓴 탭 |
+| `strokes` | jsonb | not null, 배열 | 손글씨 `[{id, color, width, points:[{x,y}]}]` |
+| `text` | text | not null, 5000자 이하 | 키보드 메모 |
+| `updated_at` | timestamptz | not null | `set_updated_at` 트리거 |
+
+**RLS**: select/update 본인, insert는 본인 + 본인 수업일 때. delete 없음.
+
+### `lesson_reports`
+
+AI 분석 리포트(비동기 job, 수업당 1개).
+
+| 컬럼 | 타입 | 제약 | 설명 |
+| --- | --- | --- | --- |
+| `lesson_id` | uuid | PK, `lessons(id)` cascade | |
+| `user_id` | uuid | not null | |
+| `status` | `lesson_report_status` | not null, default `pending` | |
+| `understanding` | integer | 0~100, `done`이면 필수 | AI 학생 이해도 |
+| `unit_title` | text | null 허용 | 교재로 추정한 단원명 |
+| `concept_results` | jsonb | not null, default `[]` | `[{concept, status, reason, evidence}]`, status = correct/vague/missing/misconception |
+| `weak_concepts` | jsonb | not null, default `[]` | 부족한 개념 카드 최대 2개 `[{concept, feedback, needs_review, evidence}]` |
+| `summary` | text | null 허용 | 한 문장 총평 |
+| `model` | text | null 허용 | 생성 모델 |
+| `error` | text | null 허용 | `failed` 이유 |
+| `created_at` / `updated_at` | timestamptz | not null | |
+
+**RLS**: select만 본인. 쓰기는 service role.
 
 ### 티치톡 테이블 (`20261202000000_create_shortform_tables.sql`)
 
@@ -255,6 +382,17 @@
 - 비공개. 경로: `{user_id}/{shortform_id}/video.mp4`, `{user_id}/{shortform_id}/thumbnail.jpg`. 100MB, `video/mp4` / `image/jpeg`.
 - 클라이언트는 본인 폴더만 select 가능. 업로드는 Edge Function(service role)이 하고, 피드의 `video_url`은 서명 URL(60분)로 내려준다.
 
+### `lesson-audio` 버킷 (수업 녹음)
+
+| 항목 | 값 |
+| --- | --- |
+| 공개 여부 | private |
+| 경로 규칙 | `{user_id}/{lesson_id}/{start_sec 5자리}.{ext}` |
+| 파일 크기 | 최대 25MB |
+| MIME 타입 | `audio/m4a`, `audio/x-m4a`, `audio/mp4`, `audio/mpeg`, `audio/aac`, `audio/wav`, `audio/webm` |
+
+- 업로드는 `sessions/turn`이 service role로 한다. 사용자 정책은 본인 폴더 select(`lesson_audio_storage_select_own`)만 있다(숏폼 미리듣기용).
+
 ## 함수
 
 ### `is_nickname_available(p_nickname text) → boolean`
@@ -267,6 +405,11 @@
 ### `set_updated_at() → trigger`
 
 `updated_at`을 `now()`로 갱신하는 공용 트리거 함수. `profiles`, `lessons`에 연결돼 있다.
+
+### `match_material_chunks(p_lesson_id uuid, p_query_embedding vector(1536), p_match_count int = 4) → table`
+
+- 한 수업의 `material_chunks`에서 코사인 유사도가 높은 순으로 최대 `p_match_count`개(1~20)를 돌려준다. 반환: `id`, `material_id`, `page`, `content`, `similarity`.
+- `security invoker`: RLS가 그대로 적용돼 본인 조각만 검색된다. `authenticated`, `service_role`만 실행 가능.
 
 ### `enforce_lesson_materials_limit() → trigger`
 

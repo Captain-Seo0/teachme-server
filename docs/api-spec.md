@@ -18,8 +18,8 @@
 | --- | --- |
 | `schools` | 구현됨 |
 | `feed` | 구현됨 (티치톡 피드) |
-| `materials` | 미구현 (501) |
-| `sessions` | 미구현 (501) |
+| `materials` | 구현됨 |
+| `sessions` | 구현됨 |
 | `shorts` | 미구현 (501) |
 | `creatomate-webhook` | 미구현 (501) |
 
@@ -147,3 +147,231 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 | 400 | `invalid_request` | 알 수 없는 `tab`, 잘못된 `limit`/`offset` |
 | 401 | `unauthorized` | 로그인 필요 |
 | 405 | `method_not_allowed` | GET이 아님 |
+
+---
+
+## `materials` — 수업 자료 처리 (비동기 job)
+
+수업 자료(PDF·PNG·JPG)에서 글자를 뽑아 개념 단위로 나누고 임베딩을 저장한다. AI 학생 질문·힌트·리포트가 이 결과를 교재 근거로 검색한다(RAG).
+수업을 만든 직후(`lesson_materials` insert 이후) 앱이 한 번 호출한다. 다시 호출해도 `pending`/`failed` 자료만 처리하므로 안전하다.
+
+### 요청
+
+`POST /materials`
+
+```json
+{ "lesson_id": "uuid" }
+```
+
+| 필드 | 타입 | 필수 | 설명 |
+| --- | --- | --- | --- |
+| `lesson_id` | uuid | O | 본인 수업 ID |
+
+### 응답 `202` (처리 시작) / `200` (처리할 자료 없음)
+
+```json
+{
+  "lesson_id": "uuid",
+  "started": true,
+  "materials": [{ "id": "uuid", "processing_status": "processing" }]
+}
+```
+
+- `202`: `pending`/`failed` 자료를 `processing`으로 바꾸고 백그라운드에서 처리한다. 응답은 바로 온다.
+- `200` + `started: false`: 처리할 자료가 없다(이미 `processing`/`done`). 업로드 후 5분이 지나도 `processing`인 자료는 멈춘 것으로 보고 다시 처리한다.
+- 진행 상황은 앱이 `lesson_materials.processing_status`를 직접 조회한다(RLS). 완료 `done`, 실패 `failed`(+`processing_error`).
+
+### 처리 순서
+
+1. Storage `lesson-materials`에서 파일을 읽는다.
+2. 함수 안에서는 파일을 파싱하지 않는다(Edge Function CPU 제한). PDF는 OpenAI Files(`purpose=user_data`)로 올려 모델이 쪽별로 옮겨 적고, 이미지는 서명 URL로 넘긴다. 파일당 32MB까지, 쪽 범위가 없으면 앞 30쪽까지. 읽은 뒤 OpenAI 파일은 지운다.
+3. `note`에 쪽 범위가 있으면("105P ~ 118P", "3~5쪽", "p.10-20") 그 쪽만 남긴다. 범위에 맞는 쪽이 없으면 전체를 쓴다.
+4. 쪽을 넘지 않게 약 800자 단위로 나누고(자료당 최대 300개) 임베딩(`text-embedding-3-small`, 1536차원)과 함께 `material_chunks`에 저장한다. 재시도 시 기존 조각은 지운다.
+5. 수업의 모든 조각에서 핵심 개념(최대 12개)을 뽑아 `material_concepts`를 다시 만든다.
+
+### 에러
+
+| status | code | 상황 |
+| --- | --- | --- |
+| 400 | `invalid_request` | 본문이 JSON이 아님 |
+| 400 | `invalid_lesson_id` | `lesson_id`가 uuid가 아님 |
+| 401 | — | 로그인하지 않음 |
+| 404 | `lesson_not_found` | 없는 수업이거나 다른 사용자의 수업 |
+| 405 | `method_not_allowed` | POST 외 메서드 |
+
+처리 중 실패는 응답이 아니라 `lesson_materials.processing_error`에 남는다.
+
+| `processing_error` | 상황 |
+| --- | --- |
+| `Could not read the uploaded file` | Storage에서 파일을 못 읽음 |
+| `Files over 32MB cannot be read. Split the PDF or set a page range` | 32MB 초과 파일 |
+| `No readable text in this file` | 글자를 하나도 못 뽑음 |
+| `AI is unavailable` | OpenAI 오류·시간 초과 |
+| `Processing failed` | 그 밖의 오류 |
+
+---
+
+## `sessions` — 가르치기 라이브 · AI 분석 리포트
+
+한 함수 안에 경로 5개가 있다. 모두 `POST`, 로그인 필수. 다른 사용자의 수업은 `404 lesson_not_found`.
+앱 호출 예: `supabase.functions.invoke('sessions/turn', { body })`.
+
+| 경로 | 언제 | 하는 일 |
+| --- | --- | --- |
+| `/sessions/start` | READY 카운트다운 끝 | 수업을 `live`로, 시작 시각 기록 |
+| `/sessions/turn` | 사용자가 설명을 한 덩어리 마칠 때마다 | STT → 교재 검색 → AI 학생 반응 |
+| `/sessions/hint` | 힌트 버튼 | 설명 방향 힌트, 힌트 사용 기록 |
+| `/sessions/nudge` | 수업 시작 직후 · 사용자가 한참 조용할 때 | AI 학생이 먼저 질문 |
+| `/sessions/end` | 종료 팝업 "끝내기" | 수업 저장, 리포트 생성 시작 (비동기) |
+| `/sessions/report` | 수업 종료 화면에서 반복 조회 | 리포트 상태, 완료되면 리포트 |
+
+수업당 AI 학생 질문은 12개(`planned_questions`)다.
+
+### `POST /sessions/start`
+
+```json
+{ "lesson_id": "uuid" }
+```
+
+응답 `200`:
+
+```json
+{ "lesson_id": "uuid", "status": "live", "started_at": "2026-12-24T10:00:00Z", "planned_questions": 12, "asked_questions": 0 }
+```
+
+- `setup` → `live`. 이미 `live`면 기존 `started_at`을 그대로 돌려준다(앱 재진입).
+- 수업 자료 처리(`materials`)가 아직 안 끝났어도 시작할 수 있다. 그동안은 교재 근거 없이 질문한다.
+
+### `POST /sessions/turn`
+
+녹음 조각을 보낼 때 (`multipart/form-data`):
+
+| 필드 | 타입 | 필수 | 설명 |
+| --- | --- | --- | --- |
+| `lesson_id` | uuid | O | |
+| `audio` | file | O | m4a/aac/mp3/wav/webm, 25MB 이하 |
+| `start_sec` | int | O | 수업 시작 기준 이 조각 시작 초 |
+| `end_sec` | int | O | 이 조각 끝 초 |
+
+텍스트로 보낼 때 (`application/json`): `{ "lesson_id", "text", "start_sec", "end_sec" }` (테스트·시연 모드용)
+
+응답 `200`:
+
+```json
+{ "transcript": "항상성은 몸 안 환경을 일정하게 유지하는 거야", "event": { "type": "question", "question": { "id": "uuid", "seq": 3, "text": "아~ 그러면 체온이 오르면 땀이 줄어드는 거죠?", "asked_at_sec": 312 } } }
+```
+
+| `event.type` | 의미 | 앱 표시 |
+| --- | --- | --- |
+| `listening` | 듣는 중 (설명이 짧거나 물어볼 게 없음) | 말풍선 없음 |
+| `question` | 새 질문 | "선생님 저 질문 있어요!" → 질문 |
+| `understood` | 대기 중인 질문이 풀림 (`text`에 리액션) | "아하! 이해했어요" |
+| `retry` | 음성 인식 결과가 비었음 (REQ-22) | "다시 말해 주세요" 안내 |
+
+- 음성은 `lesson-audio/{user_id}/{lesson_id}/{start_sec}.{ext}`에 저장되고 `lesson_utterances.audio_path`에 남는다(숏폼용).
+- 이 설명은 가장 최근 `pending` 질문의 답으로 `my_answer`에 이어 붙는다.
+- 12자 미만 설명은 기록만 하고 `listening`.
+- AI 학생은 정답을 먼저 말하지 않는다(REQ-31). 질문은 교재 근거(`match_material_chunks` 상위 4개) 범위에서만 만든다.
+
+### `POST /sessions/hint`
+
+```json
+{ "lesson_id": "uuid", "question_id": "uuid (선택, 없으면 가장 최근 질문)" }
+```
+
+응답 `200`: `{ "hint": "잠깐! 깐족이가 ... **대표적인 착각** ... **틀렸음**을 보여주세요.", "question_id": "uuid | null" }`
+
+- `**굵게**` 표시가 들어 있다. 앱이 굵은 글씨로 그린다.
+- AI가 실패해도 기본 힌트를 돌려준다(에러로 수업을 막지 않음).
+- `lessons.used_hint`, `lesson_questions.hint_used`를 `true`로 바꾼다.
+
+### `POST /sessions/nudge`
+
+AI 학생이 먼저 말을 건다. 앱이 호출 시점을 정한다(카운트다운 직후 1번, 마이크가 켜진 채 20초 넘게 말이 없을 때).
+
+```json
+{ "lesson_id": "uuid", "reason": "opening" }
+```
+
+| `reason` | 동작 |
+| --- | --- |
+| `opening` | 아직 질문이 하나도 없을 때만, 교재의 기본 개념으로 첫 질문을 만든다. 이미 질문이 있으면 `listening` |
+| `silence` | 답 안 한 질문이 있으면 그 질문을 더 쉽게 다시 묻는다(같은 질문 행, 개수 안 늘어남). 없으면 새 질문 |
+
+응답 `200`: `/sessions/turn`과 같은 `event` (`question` 또는 `listening`). 질문이 12개면 `listening`.
+
+### `POST /sessions/end`
+
+```json
+{
+  "lesson_id": "uuid",
+  "duration_sec": 5568,
+  "memo": { "mode": "handwriting", "strokes": [], "text": "" }
+}
+```
+
+응답 `202`: `{ "lesson_id": "uuid", "status": "processing" }` (이미 진행 중/완료면 `200` + 그 상태)
+
+- 수업을 `ended`로 바꾸고 `ended_at`, `duration_sec`를 저장한다. `duration_sec`가 없으면 `started_at` 기준으로 계산한다.
+- `memo`가 있으면 `lesson_memos`에 저장한다.
+- 리포트 생성은 백그라운드 job. `failed`였으면 다시 호출해 재시도한다.
+
+### `POST /sessions/report`
+
+```json
+{ "lesson_id": "uuid" }
+```
+
+생성 중: `{ "lesson_id": "uuid", "status": "processing", "error": null }`
+실패: `{ "lesson_id": "uuid", "status": "failed", "error": "AI is unavailable" }`
+완료 `200`:
+
+```json
+{
+  "lesson_id": "uuid",
+  "status": "done",
+  "report": {
+    "subject_name": "생명과학I",
+    "unit_title": "III. 항상성과 몸의 조절",
+    "ai_student": "kkanjogi",
+    "ai_student_name": "깐족이",
+    "started_at": "2026-12-24T10:00:00Z",
+    "duration_sec": 5568,
+    "used_hint": true,
+    "understanding": 57,
+    "planned_questions": 12,
+    "questions": [
+      { "id": "uuid", "seq": 1, "text": "...", "asked_at_sec": 312, "result": "blocked", "my_answer": "...", "hint_used": false }
+    ],
+    "weak_concepts": [
+      { "concept": "삼투압과 혈장 농도 조절", "feedback": "‘삼투압과 혈장 농도 조절’ 과정에서 ...", "needs_review": true, "evidence": { "page": 3, "quote": "..." } }
+    ],
+    "concept_results": [
+      { "concept": "항상성", "status": "correct", "reason": "...", "evidence": { "page": 1, "quote": "..." } }
+    ],
+    "summary": "한 문장 총평"
+  }
+}
+```
+
+- `understanding`: 개념 판정으로 계산한다. 정확 1, 모호 0.5, 누락·오개념 0의 평균 × 100. 같은 수업은 다시 열어도 같은 값(REQ-44).
+- 질문 타임라인(REQ-46): `questions`를 `seq` 순서대로 그리고 `result = blocked`를 빨간 칸으로 표시한다. 칸을 누르면 `my_answer`를 보여준다.
+- 설명을 하나도 안 하고 끝내면 AI 호출 없이 이해도 0으로 완료된다.
+
+### 공통 에러
+
+| status | code | 상황 |
+| --- | --- | --- |
+| 400 | `invalid_request` | 본문 형식 오류 |
+| 400 | `invalid_lesson_id` | `lesson_id`가 uuid가 아님 |
+| 401 | — | 로그인하지 않음 |
+| 404 | `unknown_route` | `/sessions/{start,turn,hint,nudge,end,report}` 외 경로 |
+| 404 | `lesson_not_found` | 없는 수업이거나 다른 사용자의 수업 |
+| 404 | `report_not_found` | `/report`를 `/end` 전에 호출 |
+| 405 | `method_not_allowed` | POST 외 메서드 |
+| 409 | `student_not_selected` | 수업에 `ai_student`가 없음 |
+| 409 | `lesson_not_live` | `/turn`, `/nudge`를 `live`가 아닌 수업에 호출 |
+| 409 | `lesson_ended` | 끝난 수업을 `/start` |
+| 413 | `audio_too_large` | 음성 25MB 초과 |
+| 502 | `ai_error` / `ai_timeout` / `ai_rate_limited` / `ai_bad_response` | OpenAI 오류 |
+| 500 | `server_misconfigured` | `OPENAI_API_KEY` 미설정 |
