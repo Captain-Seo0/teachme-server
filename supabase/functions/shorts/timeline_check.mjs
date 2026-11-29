@@ -24,11 +24,19 @@ rows[3].audio_path = null; // no recording
 rows[5].text = "   "; // blank
 const clips = toClips(rows);
 assert.equal(clips.length, 10);
-assert.ok(clips.every((c) => c.durationSec === 8));
+// 8 s chunks cut at a pause: the 1 s quiet tail is dropped
+assert.ok(clips.every((c) => c.durationSec === 7 && c.trimStartSec === 0));
 
 // missing end_sec falls back to a length estimate
 const est = toClips([{ id: 99, text: "가".repeat(40), start_sec: 0, end_sec: null, audio_path: "p" }]);
 assert.equal(est[0].durationSec, 10);
+
+// speech offsets win: 2.0~6.5 s of speech in a 9 s file → play 1.75~6.85 s
+const timed = toClips([{ id: 1, text: "가", start_sec: 0, end_sec: 9, audio_path: "p", speech_start_ms: 2000, speech_end_ms: 6500 }]);
+assert.equal(timed[0].trimStartSec, 1.75);
+assert.equal(timed[0].durationSec, 5.1);
+// a 25 s chunk was cut by the cap, not a pause: keep it whole
+assert.equal(toClips([{ id: 1, text: "가", start_sec: 0, end_sec: 25, audio_path: "p" }])[0].durationSec, 25);
 
 // windows land within target ± 5
 const windows = pickWindows(clips, 45, []);
@@ -45,13 +53,13 @@ assert.deepEqual(pickWindows(clips.slice(0, 1), 45, []), []);
 // a short lesson still yields one window when it has at least 15s
 const short = pickWindows(clips.slice(0, 3), 45, []);
 assert.equal(short.length, 1);
-assert.equal(short[0].totalSec, 24);
+assert.equal(short[0].totalSec, 21);
 
 // render script: back-to-back audio and subtitles, AI label, student image
 const req = buildRenderRequest({
   clips: [
     { text: "가", durationSec: 5, audioUrl: "https://a/1" },
-    { text: "나", durationSec: 7.5, audioUrl: "https://a/2" },
+    { text: "나", durationSec: 7.5, trimStartSec: 1.2, audioUrl: "https://a/2" },
   ],
   assetsBaseUrl: "https://x/storage/v1/object/public/shorts-assets",
   student: "kkanjogi",
@@ -64,6 +72,8 @@ assert.equal(req.metadata, "sf-1");
 const audios = req.source.elements.filter((e) => e.type === "audio");
 assert.deepEqual(audios.map((a) => a.time), [0, 5]);
 assert.deepEqual(audios.map((a) => a.duration), [5, 7.5]);
+assert.deepEqual(audios.map((a) => [a.trim_start, a.trim_duration]), [[0, 5], [1.2, 7.5]]);
+assert.ok(audios.every((a) => a.audio_fade_in > 0 && a.audio_fade_out > 0));
 const texts = req.source.elements.filter((e) => e.type === "text");
 assert.ok(texts.some((t) => t.text === AI_LABEL), "AI label missing");
 assert.ok(req.source.elements.some((e) => e.source?.endsWith(ASSET_FILES.student("kkanjogi"))));

@@ -283,6 +283,8 @@ AI 학생 질문 1개 = 1행 = 리포트 질문 타임라인 한 칸. `sessions`
 | `end_sec` | integer | null 허용 | |
 | `question_id` | uuid | null 허용, `lesson_questions(id)` set null | 이 발화가 답한/만든 질문 |
 | `audio_path` | text | null 허용 | `lesson-audio` 버킷 경로 |
+| `speech_start_ms` | int | null 허용 | 녹음 파일 안 목소리 시작(ms). 앱이 마이크 음량으로 측정 |
+| `speech_end_ms` | int | null 허용 | 목소리 끝(ms). 둘 다 null이거나 둘 다 있음(시작 < 끝) |
 | `created_at` | timestamptz | not null | |
 
 **인덱스**: `lesson_utterances_lesson_id_idx` (`lesson_id`, `id`). **RLS**: select만 본인.

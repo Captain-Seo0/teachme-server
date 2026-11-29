@@ -6,12 +6,13 @@
 //   → 200 { shortform: { id, status, title, duration_sec, error_code, published_at } | null }
 //
 // Flow: check the lesson/report → pick a highlight (selecting) → sign the audio → ask Creatomate to render
-// (rendering) → `creatomate-webhook` stores the mp4 and marks it ready.
+// (rendering) → `creatomate-webhook` stores the mp4 and marks it ready. GET repairs a row the webhook missed.
 //
 // Secrets: CREATOMATE_API_KEY, CREATOMATE_WEBHOOK_SECRET (see creatomate-webhook).
 // The public `shorts-assets` bucket must hold the background and student images (see timeline.ts ASSET_FILES).
 
 import { AppError, jsonResponse, withErrorHandling } from "../_shared/errors.ts";
+import { fetchRender, finishShortform } from "../_shared/shortformRender.ts";
 import { createAdminClient, createUserClient } from "../_shared/supabase.ts";
 
 import { chooseHighlight } from "./highlight.ts";
@@ -33,6 +34,8 @@ const AUDIO_BUCKET = "lesson-audio";
 const AUDIO_URL_TTL_SEC = 60 * 60; // long enough for the render to fetch every clip
 const POLL_AFTER_MS = 5000;
 const CREATOMATE_RENDERS_URL = "https://api.creatomate.com/v1/renders";
+/** A row still rendering after this long is checked with Creatomate directly (the webhook may have been missed). */
+const REPAIR_AFTER_MS = 60 * 1000;
 
 function requireEnv(name: string): string {
   const value = Deno.env.get(name);
@@ -116,7 +119,7 @@ async function handleCreate(req: Request): Promise<Response> {
   const [utterances, solved] = await Promise.all([
     admin
       .from("lesson_utterances")
-      .select("id, speaker, text, start_sec, end_sec, audio_path")
+      .select("id, speaker, text, start_sec, end_sec, audio_path, speech_start_ms, speech_end_ms")
       .eq("lesson_id", lessonId)
       .order("id", { ascending: true }),
     admin.from("lesson_questions").select("asked_at_sec").eq("lesson_id", lessonId).eq("result", "solved"),
@@ -199,6 +202,7 @@ async function handleCreate(req: Request): Promise<Response> {
         return {
           text: c.text,
           durationSec: c.durationSec,
+          trimStartSec: c.trimStartSec,
           audioUrl: urlByPath.get(c.audioPath)!,
           bubble: line ? bubbleTextFor(line.text) : null,
         };
@@ -284,13 +288,52 @@ async function requestRender(apiKey: string, body: unknown): Promise<string> {
 
 async function handleStatus(req: Request): Promise<Response> {
   const lessonId = requireLessonId(new URL(req.url).searchParams.get("lesson_id"));
-  const { data, error } = await createUserClient(req)
+  const columns = "id, lesson_id, status, title, duration_sec, error_code, published_at";
+  const userClient = createUserClient(req);
+  const { data, error } = await userClient
     .from("shortforms")
-    .select("id, lesson_id, status, title, duration_sec, error_code, published_at")
+    .select(`${columns}, user_id, creatomate_render_id, updated_at`)
     .eq("lesson_id", lessonId)
     .maybeSingle();
   if (error) throw error;
-  return jsonResponse({ shortform: data ?? null });
+  if (!data) return jsonResponse({ shortform: null });
+
+  let row = data;
+  if (
+    row.status === "rendering" &&
+    row.creatomate_render_id &&
+    Date.now() - new Date(row.updated_at as string).getTime() > REPAIR_AFTER_MS
+  ) {
+    row = await repairStuck(row) ?? row;
+  }
+  const { user_id: _u, creatomate_render_id: _r, updated_at: _t, ...shortform } = row;
+  return jsonResponse({ shortform });
+}
+
+/**
+ * The webhook was missed or arrived too early: ask Creatomate and finish the row here.
+ * Errors are logged, never thrown, so the app still gets the current status.
+ */
+// deno-lint-ignore no-explicit-any
+async function repairStuck(row: Record<string, any>): Promise<Record<string, any> | null> {
+  const apiKey = Deno.env.get("CREATOMATE_API_KEY");
+  if (!apiKey) return null;
+  try {
+    const admin = createAdminClient();
+    const render = await fetchRender(apiKey, row.creatomate_render_id);
+    const result = await finishShortform(admin, { id: row.id, user_id: row.user_id, status: row.status }, render);
+    if (result === "pending") return null;
+    const { data } = await admin
+      .from("shortforms")
+      .select("id, lesson_id, status, title, duration_sec, error_code, published_at, user_id, creatomate_render_id, updated_at")
+      .eq("id", row.id)
+      .single();
+    console.log("shorts: repaired a stuck render", row.id, result);
+    return data;
+  } catch (err) {
+    console.error("shorts: repair failed", row.id, err);
+    return null;
+  }
 }
 
 Deno.serve(withErrorHandling((req) => {
