@@ -127,6 +127,8 @@ export function validateJudgements(
   }
 
   let demoted = 0;
+  /** Which verdicts were dropped, for the function log. Ids only: the quote is the user's speech. */
+  const dropped: string[] = [];
   const judgements: ElementJudgement[] = [];
   for (const card of cards) {
     for (const el of card.elements) {
@@ -135,6 +137,7 @@ export function validateJudgements(
       const quote = squash(String(r?.quote ?? ""));
       const key = loose(quote);
       if (verdict !== "absent" && (!key || !spoken.some((u) => u.includes(key)))) {
+        dropped.push(`${card.id}/${el.id}:${verdict}`);
         verdict = "absent";
         demoted++;
       }
@@ -146,7 +149,9 @@ export function validateJudgements(
       });
     }
   }
-  if (demoted > 0) console.log(`report: ${demoted} verdict(s) demoted to absent (quote not inside one teacher utterance)`);
+  if (demoted > 0) {
+    console.log(`report: ${demoted} verdict(s) demoted to absent (quote not inside one teacher utterance)`, dropped);
+  }
   return { judgements, demoted };
 }
 
@@ -278,7 +283,8 @@ export async function judgeElements(
 - [학생] 발화는 맥락을 이해하기 위한 것이다. 학생이 한 말을 교사가 한 말로 치지 않는다. 학생 질문에 교사가 "응", "맞아"로 답한 것은 그 내용을 교사가 말한 것으로 보지 않는다.
 - 같은 요소를 여러 번 말했으면 마지막 설명을 기준으로 판정한다. 먼저 틀리게 말했어도 이후에 바로잡았다면 wrong 이 아니다. quote 도 마지막(최종) 설명에서 가져온다.
 - 음성 인식 오류 보정: 교사가 이후에 같은 요소를 고쳐 말한 경우, 또는 발음이 비슷하고 문맥상 음성 인식 오류임이 분명한 경우에만 보정해서 판정한다. 그 밖에는 들린 그대로 판정한다.
-- quote: 근거가 되는 교사의 말을 [교사#N] 발화 하나 안에서 한 글자도 바꾸지 말고 그대로 복사한다. 여러 발화를 이어 붙이거나 요약·고쳐쓰기·생략 표시(...)를 하지 않는다. absent 이면 "".
+- 보정은 판정할 때만 머릿속으로 한다. 뜻이 반대가 되는 보정은 절대 하지 않는다: 선형↔비선형, 있다↔없다, 같다↔다르다, 먼저↔나중, 가능↔불가능처럼 한 글자·한 단어로 뜻이 뒤집히는 말은 들린 그대로 판정한다. 앞에서 바르게 말했다가 뒤에서 반대로 말했으면 마지막 말(틀린 말) 기준으로 wrong 이다.
+- quote: 근거가 되는 교사의 말을 [교사#N] 발화 하나 안에서 한 글자도 바꾸지 말고 그대로 복사한다. 음성 인식 오류가 있어도 보정하지 않은 원래 글자 그대로 복사한다(예: 발화가 "틀리는 선형 자료구조야"이면 quote 도 "틀리는 선형 자료구조야"). 여러 발화를 이어 붙이거나 요약·고쳐쓰기·생략 표시(...)를 하지 않는다. absent 이면 "".
 - 교재에 없는 내용으로 판단하지 않는다. 모든 요소에 대해 빠짐없이 하나씩 답한다.
 JSON 으로만 답: {"judgements":[{"concept_id":"","element_id":"","verdict":"correct","quote":""}]}`,
       },
