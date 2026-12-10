@@ -242,6 +242,18 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 
 수업당 AI 학생 질문은 12개(`planned_questions`)다.
 
+**수업 상태 `state`** — `start`, `turn`(무시된 조각 제외), `nudge` 응답에 함께 온다. 앱은 이 값만 보고 화면을 그린다.
+
+```json
+{ "phase": "asking", "asked": 3, "planned": 12 }
+```
+
+| `phase` | 의미 | 앱 표시 |
+| --- | --- | --- |
+| `asking` | 답을 기다리는 질문이 있음 | 질문 말풍선 |
+| `listening` | 기다리는 질문 없음, 사용자가 설명하는 중 | 말풍선 없음 |
+| `finished` | 12개를 다 묻고 모두 답함 | 수업 종료 안내 ("끝내기"를 누르게 함) |
+
 ### `POST /sessions/start`
 
 ```json
@@ -251,7 +263,7 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 응답 `200`:
 
 ```json
-{ "lesson_id": "uuid", "status": "live", "started_at": "2026-12-24T10:00:00Z", "planned_questions": 12, "asked_questions": 0 }
+{ "lesson_id": "uuid", "status": "live", "started_at": "2026-12-24T10:00:00Z", "planned_questions": 12, "asked_questions": 0, "state": { "phase": "listening", "asked": 0, "planned": 12 } }
 ```
 
 - `setup` → `live`. 이미 `live`면 기존 `started_at`을 그대로 돌려준다(앱 재진입).
@@ -275,14 +287,20 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 응답 `200`:
 
 ```json
-{ "transcript": "항상성은 몸 안 환경을 일정하게 유지하는 거야", "event": { "type": "question", "question": { "id": "uuid", "seq": 3, "text": "아~ 그러면 체온이 오르면 땀이 줄어드는 거죠?", "asked_at_sec": 312 } } }
+{ "transcript": "항상성은 몸 안 환경을 일정하게 유지하는 거야", "event": { "type": "question", "question": { "id": "uuid", "seq": 3, "text": "아~ 그러면 체온이 오르면 땀이 줄어드는 거죠?", "asked_at_sec": 312 } }, "state": { "phase": "asking", "asked": 3, "planned": 12 } }
+```
+
+`understood`는 다음 질문을 함께 준다(같은 LLM 호출에서 만든다). 앱은 리액션을 보여 준 뒤 바로 띄운다. 남은 질문이 없으면 `next_question`이 `null`이다.
+
+```json
+{ "transcript": "...", "event": { "type": "understood", "text": "아하! 그래서 그렇구나", "next_question": { "id": "uuid", "seq": 4, "text": "그럼 ...", "asked_at_sec": 318 } }, "state": { "phase": "asking", "asked": 4, "planned": 12 } }
 ```
 
 | `event.type` | 의미 | 앱 표시 |
 | --- | --- | --- |
 | `listening` | 듣는 중 (설명이 짧거나 물어볼 게 없음) | 말풍선 없음 |
 | `question` | 새 질문 | "선생님 저 질문 있어요!" → 질문 |
-| `understood` | 대기 중인 질문이 풀림 (`text`에 리액션) | "아하! 이해했어요" |
+| `understood` | 대기 중인 질문이 풀림 (`text`에 리액션, `next_question`에 다음 질문 또는 `null`) | "아하! 이해했어요" → 다음 질문 |
 | `retry` | 음성 인식 결과가 비었음 (REQ-22). 응답에 `"ignored": true`가 함께 오면 아래 "무시된 조각" | "다시 말해 주세요" 안내 |
 
 **무시된 조각** — 응답 `200`: `{ "transcript": "", "ignored": true, "event": { "type": "retry" } }`
@@ -313,7 +331,7 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 
 ### `POST /sessions/nudge`
 
-AI 학생이 먼저 말을 건다. 앱이 호출 시점을 정한다(카운트다운 직후 1번, 마이크가 켜진 채 20초 넘게 말이 없을 때).
+AI 학생이 먼저 말을 건다. 앱이 호출 시점을 정한다(카운트다운 직후 1번, 마이크가 켜진 채 15초 넘게 말이 없을 때). 다음 질문은 `turn`의 `understood`가 함께 주므로, `silence`는 예외 상황(다음 질문을 못 받았을 때 등)용이다.
 
 ```json
 { "lesson_id": "uuid", "reason": "opening" }
@@ -324,7 +342,7 @@ AI 학생이 먼저 말을 건다. 앱이 호출 시점을 정한다(카운트�
 | `opening` | 아직 질문이 하나도 없을 때만, 교재의 기본 개념으로 첫 질문을 만든다. 이미 질문이 있으면 `listening` |
 | `silence` | 답 안 한 질문이 있으면 그 질문을 더 쉽게 다시 묻는다(같은 질문 행, 개수 안 늘어남). 없으면 새 질문 |
 
-응답 `200`: `/sessions/turn`과 같은 `event` (`question` 또는 `listening`). 질문이 12개면 `listening`.
+응답 `200`: `/sessions/turn`과 같은 `event` (`question` 또는 `listening`)와 `state`. 질문이 12개면 `listening`.
 
 ### `POST /sessions/end`
 
