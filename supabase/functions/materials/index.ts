@@ -7,7 +7,10 @@
 //   file → the model reads it (PDF via OpenAI Files, image via a signed URL; nothing is parsed here
 //   because Edge Functions only get ~2s of CPU) → keep the page range written in `note`
 //   → ~800-char chunks → embeddings → material_chunks
-//   → key concepts for the whole lesson → material_concepts
+// Key concepts (material_concepts) are a separate request: when the chunks are done the job calls this same
+// endpoint again with { "lesson_id", "step": "concepts" }, so concept extraction gets its own 150s.
+// That call also works as a retry: POST { "lesson_id", "step": "concepts" } rebuilds the concepts from the
+// stored chunks (202), or answers { started: false } when the lesson has no chunks.
 // Progress is `lesson_materials.processing_status` (pending → processing → done | failed).
 // The app reads that column directly (RLS) to show progress.
 
@@ -44,7 +47,7 @@ type MaterialRow = {
 Deno.serve(withErrorHandling(async (req) => {
   if (req.method !== "POST") throw new AppError(405, "method_not_allowed", "Use POST");
 
-  let body: { lesson_id?: unknown };
+  let body: { lesson_id?: unknown; step?: unknown };
   try {
     body = await req.json();
   } catch {
@@ -52,6 +55,9 @@ Deno.serve(withErrorHandling(async (req) => {
   }
   const lessonId = typeof body.lesson_id === "string" ? body.lesson_id : "";
   if (!UUID_RE.test(lessonId)) throw new AppError(400, "invalid_lesson_id", "lesson_id must be a uuid");
+  if (body.step !== undefined && body.step !== "concepts") {
+    throw new AppError(400, "invalid_step", 'step must be "concepts" when given');
+  }
 
   // Ownership check with the caller's JWT (RLS): other users' lessons are simply not found.
   const userClient = createUserClient(req);
@@ -62,6 +68,8 @@ Deno.serve(withErrorHandling(async (req) => {
     .maybeSingle();
   if (lessonError) throw lessonError;
   if (!lesson) throw new AppError(404, "lesson_not_found", "Lesson not found");
+
+  if (body.step === "concepts") return await startConceptsStep(req, userClient, lesson);
 
   const { data: materials, error: materialsError } = await userClient
     .from("lesson_materials")
@@ -86,7 +94,7 @@ Deno.serve(withErrorHandling(async (req) => {
     .in("id", todo.map((m) => m.id));
   if (markError) throw markError;
 
-  const job = processLesson(admin, lesson.id, lesson.user_id, lesson.subject_name, todo, rows);
+  const job = processLesson(admin, lesson.id, lesson.user_id, lesson.subject_name, todo, req);
   if (typeof EdgeRuntime !== "undefined") EdgeRuntime.waitUntil(job);
   else await job; // local tests without the edge runtime
 
@@ -100,6 +108,67 @@ Deno.serve(withErrorHandling(async (req) => {
   );
 }));
 
+/** step "concepts": rebuild the concepts from the stored chunks in the background. Independent of material status. */
+async function startConceptsStep(
+  req: Request,
+  userClient: SupabaseClient,
+  lesson: { id: string; user_id: string; subject_name: string },
+): Promise<Response> {
+  const { count, error } = await userClient
+    .from("material_chunks")
+    .select("id", { count: "exact", head: true })
+    .eq("lesson_id", lesson.id);
+  if (error) throw error;
+  if (!count) return jsonResponse({ lesson_id: lesson.id, step: "concepts", started: false });
+
+  const { data: notes, error: notesError } = await userClient
+    .from("lesson_materials")
+    .select("note")
+    .eq("lesson_id", lesson.id)
+    .order("created_at");
+  if (notesError) throw notesError;
+
+  const job = rebuildConcepts(createAdminClient(), lesson.id, lesson.user_id, lesson.subject_name, (notes ?? []) as { note: string | null }[])
+    .catch((err) => logConceptsFailure(lesson.id, err));
+  if (typeof EdgeRuntime !== "undefined") EdgeRuntime.waitUntil(job);
+  else await job;
+
+  return jsonResponse({ lesson_id: lesson.id, step: "concepts", started: true }, 202);
+}
+
+function logConceptsFailure(lessonId: string, err: unknown) {
+  const message = err instanceof Error ? err.message : JSON.stringify(err);
+  const stack = err instanceof Error ? (err.stack ?? "").split("\n").slice(0, 4).join("\n") : "";
+  console.error(`materials: concepts for lesson ${lessonId} failed: ${message}\n${stack}`);
+}
+
+/** Starts the concepts step as a new request so it gets its own time limit. Never touches material status. */
+async function requestConceptsStep(lessonId: string, req: Request): Promise<void> {
+  const base = Deno.env.get("SUPABASE_URL");
+  const auth = req.headers.get("Authorization");
+  if (!base || !auth) {
+    console.error(`materials: cannot start concepts for lesson ${lessonId}: ${!base ? "SUPABASE_URL" : "Authorization"} missing`);
+    return;
+  }
+  const headers: Record<string, string> = { "Content-Type": "application/json", Authorization: auth };
+  const apikey = req.headers.get("apikey");
+  if (apikey) headers.apikey = apikey;
+  try {
+    const res = await fetch(`${base.replace(/\/$/, "")}/functions/v1/materials`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ lesson_id: lessonId, step: "concepts" }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    await res.text();
+    if (res.status !== 202 && res.status !== 200) {
+      console.error(`materials: concepts step for lesson ${lessonId} answered ${res.status}`);
+    }
+  } catch (err) {
+    console.error(`materials: concepts step for lesson ${lessonId} could not be requested: ${err instanceof Error ? err.message : err}`);
+  }
+}
+
 function statusList(rows: Pick<MaterialRow, "id" | "processing_status">[]) {
   return rows.map((m) => ({ id: m.id, processing_status: m.processing_status }));
 }
@@ -110,7 +179,7 @@ async function processLesson(
   userId: string,
   subjectName: string,
   todo: MaterialRow[],
-  all: MaterialRow[],
+  req: Request,
 ): Promise<void> {
   for (const material of todo) {
     try {
@@ -126,14 +195,8 @@ async function processLesson(
     }
   }
 
-  // Concepts are per lesson (all materials together), so rebuild them once at the end.
-  try {
-    await rebuildConcepts(admin, lessonId, userId, subjectName, all);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : JSON.stringify(err);
-    const stack = err instanceof Error ? (err.stack ?? "").split("\n").slice(0, 4).join("\n") : "";
-    console.error(`materials: concepts for lesson ${lessonId} failed: ${message}\n${stack}`);
-  }
+  // Concepts are per lesson (all materials together) and slow, so they run as their own request.
+  await requestConceptsStep(lessonId, req);
 }
 
 async function processMaterial(admin: SupabaseClient, material: MaterialRow): Promise<void> {
@@ -179,7 +242,7 @@ async function rebuildConcepts(
   lessonId: string,
   userId: string,
   subjectName: string,
-  materials: MaterialRow[],
+  materials: { note: string | null }[],
 ): Promise<void> {
   const { data: chunks, error } = await admin
     .from("material_chunks")
@@ -196,10 +259,15 @@ async function rebuildConcepts(
     pages: chunks.map((c) => ({ page: c.page, text: c.content })),
   });
 
-  if (concepts.length === 0) console.warn(`materials: lesson ${lessonId} ended with 0 concepts`);
-  await admin.from("material_concepts").delete().eq("lesson_id", lessonId);
-  if (concepts.length === 0) return;
-  const { error: insertError } = await admin.from("material_concepts").insert(
+  if (concepts.length === 0) {
+    // Keep what the lesson already has rather than wiping it for nothing.
+    console.warn(`materials: lesson ${lessonId} ended with 0 concepts`);
+    return;
+  }
+
+  // Insert first, delete the older rows after: a run cut off midway never leaves the lesson empty.
+  // Old rows are told apart by created_at, so overlapping runs end with the newest run's rows only.
+  const { data: inserted, error: insertError } = await admin.from("material_concepts").insert(
     concepts.map((c, i) => ({
       lesson_id: lessonId,
       user_id: userId,
@@ -211,6 +279,11 @@ async function rebuildConcepts(
       misconceptions: c.misconceptions,
       sort_order: i,
     })),
-  );
+  ).select("created_at");
   if (insertError) throw insertError;
+
+  const newest = (inserted ?? []).map((r: { created_at: string }) => r.created_at).sort()[0];
+  if (!newest) return;
+  const { error: deleteError } = await admin.from("material_concepts").delete().eq("lesson_id", lessonId).lt("created_at", newest);
+  if (deleteError) throw deleteError;
 }
