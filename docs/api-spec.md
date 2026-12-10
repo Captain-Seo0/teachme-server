@@ -181,13 +181,28 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 - `200` + `started: false`: 처리할 자료가 없다(이미 `processing`/`done`). 업로드 후 5분이 지나도 `processing`인 자료는 멈춘 것으로 보고 다시 처리한다.
 - 진행 상황은 앱이 `lesson_materials.processing_status`를 직접 조회한다(RLS). 완료 `done`, 실패 `failed`(+`processing_error`).
 
+### 개념 생성 단계 `step: "concepts"`
+
+```json
+{ "lesson_id": "uuid", "step": "concepts" }
+```
+
+핵심 개념(`material_concepts`) 만들기는 청크 처리와 **별도 요청**이다. 긴 교재는 청크 저장만 약 120초가 걸려 같은 요청(150초 제한) 안에서 이어 하면 중간에 끊기기 때문이다.
+
+- 자동: 교재 처리가 끝나면 함수가 같은 엔드포인트에 `step: "concepts"`로 자기 자신을 다시 호출한다(요청의 `Authorization`을 그대로 전달, 주소는 `SUPABASE_URL`). 새 요청이 새 150초를 받는다. 이 호출이 실패해도 교재 상태(`processing_status`)는 바뀌지 않고, 서버 로그에 lesson_id와 상태코드가 남는다.
+- 수동(재시도): 앱이나 운영자가 직접 호출해도 된다. 교재가 모두 `done`이어도 실행된다.
+- `202` + `started: true`: 저장된 청크가 있어 개념 생성을 백그라운드로 시작했다. 결과는 `material_concepts`에서 읽는다.
+- `200` + `started: false`: 이 수업에 청크가 없어 아무것도 하지 않았다.
+- `step` 값이 `"concepts"`가 아니면 `400 invalid_step`.
+- 새 개념을 모두 만든 뒤에 저장하고, 그 다음 이전 개념을 지운다. 중간에 끊기거나 겹쳐 돌아도 개념이 0개로 남지 않는다. 생성 결과가 0개면 기존 개념을 그대로 둔다.
+
 ### 처리 순서
 
 1. Storage `lesson-materials`에서 파일을 읽는다.
 2. 함수 안에서는 파일을 파싱하지 않는다(Edge Function CPU 제한). PDF는 OpenAI Files(`purpose=user_data`)로 올려 모델이 쪽별로 옮겨 적고, 이미지는 서명 URL로 넘긴다. 파일당 32MB까지, 쪽 범위가 없으면 앞 30쪽까지. 읽은 뒤 OpenAI 파일은 지운다.
 3. `note`에 쪽 범위가 있으면("105P ~ 118P", "3~5쪽", "p.10-20") 그 쪽만 남긴다. 범위에 맞는 쪽이 없으면 전체를 쓴다.
 4. 쪽을 넘지 않게 약 800자 단위로 나누고(자료당 최대 300개) 임베딩(`text-embedding-3-small`, 1536차원)과 함께 `material_chunks`에 저장한다. 재시도 시 기존 조각은 지운다.
-5. 수업의 모든 조각에서 핵심 개념(최대 12개)을 뽑아 `material_concepts`를 다시 만든다. 개념마다 필수 요소 2~4개(교재 근거 문장 `source_text` + `page`)와 자주 하는 오개념 1~2개를 함께 만든다(`temperature` 0). 근거 문장이 교재 텍스트에 없는 요소는 버리고, 요소가 2개 미만인 개념은 제외한다.
+5. (별도 요청 `step: "concepts"`) 수업의 모든 조각에서 핵심 개념(최대 12개)을 뽑아 `material_concepts`를 다시 만든다. 개념마다 필수 요소 2~4개(교재 근거 문장 `source_text` + `page`)와 자주 하는 오개념 1~2개를 함께 만든다(`temperature` 0). 근거 문장이 교재 텍스트에 없는 요소는 버리고, 요소가 2개 미만인 개념은 제외한다.
 
 ### 에러
 

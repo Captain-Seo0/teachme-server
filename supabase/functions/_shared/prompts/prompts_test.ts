@@ -127,31 +127,43 @@ Deno.test("an old concept without cards is judged by its definition as one eleme
   assertEquals(built.understanding, 100);
 });
 
-Deno.test("concept cards drop elements not in the material and concepts left with fewer than 2", () => {
-  const material = "[p.1]\n항상성은 내부 환경을  일정하게 유지하는 것이다. 음성 피드백이 작동한다.";
+Deno.test("concept cards: source sentences match despite line breaks, marks and quotes", () => {
+  const material = "[p.1]\n항상성은 **내부 환경**을\n일정하게 유지하는 것이다.\n- 음성 피드백이 \"작동\"한다";
   const out = normalizeConcepts(
-    [
-      {
-        name: "항상성",
-        definition: "정의",
-        elements: [
-          { text: "a", source_text: "내부 환경을 일정하게 유지하는 것이다", page: 1 },
-          { text: "b", source_text: "음성 피드백이 작동한다", page: 1 },
-          { text: "c", source_text: "교재에 없는 문장", page: 1 },
-        ],
-        misconceptions: [{ text: "m1" }, { text: "m2" }, { text: "m3" }],
-      },
-      {
-        name: "ADH",
-        definition: "정의",
-        elements: [{ text: "a", source_text: "음성 피드백이 작동한다" }, { text: "b", source_text: "없는 문장" }],
-      },
-    ],
+    [{
+      name: "항상성",
+      definition: "정의",
+      elements: [
+        { text: "a", source_text: "항상성은 내부 환경을 일정하게 유지하는 것이다", page: 1 },
+        { text: "b", source_text: "음성 피드백이 ‘작동’한다.", page: 1 },
+      ],
+    }],
     material,
   );
-  assertEquals(out.map((c) => c.name), ["항상성"]);
   assertEquals(out[0].elements.map((e) => e.id), ["A", "B"]);
-  assertEquals(out[0].misconceptions.length, 2);
+  assertEquals(out[0].elements[1].source_text, "음성 피드백이 ‘작동’한다."); // stored as the model wrote it
+});
+
+Deno.test("concept cards: a concept with one or zero valid elements is kept, valid ones first", () => {
+  const material = "[p.1]\n항상성은 내부 환경을 일정하게 유지하는 것이다. 음성 피드백이 작동한다.";
+  const stats = { received: 0, kept: 0, droppedElements: 0, withoutElements: 0 };
+  const out = normalizeConcepts(
+    [
+      { name: "없음", definition: "d0", elements: [{ text: "x", source_text: "교재에 없는 문장" }] },
+      {
+        name: "하나",
+        definition: "d1",
+        elements: [{ text: "a", source_text: "음성 피드백이 작동한다" }, { text: "b", source_text: "교재에 없는 문장" }],
+      },
+      { name: "둘", definition: "d2", elements: [{ text: "a", source_text: "내부 환경을 일정하게" }, { text: "b", source_text: "음성 피드백이 작동한다" }] },
+      { name: "", definition: "이름 없음" },
+    ],
+    material,
+    stats,
+  );
+  assertEquals(out.map((c) => [c.name, c.elements.length]), [["하나", 1], ["둘", 2], ["없음", 0]]);
+  assertEquals(out[0].elements[0].id, "A");
+  assertEquals(stats, { received: 4, kept: 3, droppedElements: 2, withoutElements: 1 });
 });
 
 Deno.test("normalizeReport keeps code-computed results and only lets non-correct concepts be weak", () => {
