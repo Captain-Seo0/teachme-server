@@ -35,7 +35,12 @@ export interface ConceptResult {
   status: ConceptStatus;
   reason: string;
   evidence: { page: number; quote: string | null } | null;
-  elements: { id: string; text: string; verdict: Verdict; quote: string }[];
+  /** The AI student asked a question about this concept (see understandingFrom). */
+  asked: boolean;
+  /** A question about this concept ended blocked (막힘) or unanswered: counted even if never explained. */
+  blocked: boolean;
+  /** `scored`: counted in the understanding score. */
+  elements: { id: string; text: string; verdict: Verdict; quote: string; scored: boolean }[];
 }
 
 export interface ReportInput {
@@ -43,7 +48,17 @@ export interface ReportInput {
   subjectName: string;
   concepts: ConceptCard[];
   material: { page: number; content: string }[];
-  questions: { seq: number; text: string; askedAtSec: number; myAnswer: string | null; hintUsed: boolean }[];
+  questions: {
+    seq: number;
+    text: string;
+    askedAtSec: number;
+    myAnswer: string | null;
+    hintUsed: boolean;
+    /** Concept the question aimed at (lesson_questions.concept). */
+    concept?: string | null;
+    /** lesson_questions.result at the end of the lesson (pending = never answered). */
+    result?: string | null;
+  }[];
   /** The teacher's (user's) utterances only. */
   explanation: { startSec: number; text: string }[];
   /** Everything said, in time order, both speakers. Student lines are context only. */
@@ -150,16 +165,54 @@ export function isCovered(verdicts: Verdict[]): boolean {
 }
 
 /**
- * Score over the covered concepts only: their correct elements ÷ all their elements × 100.
- * `concepts` is one verdict list per concept. null = no concepts at all; 0 = none covered.
+ * Which elements of a concept count in the score.
+ * - The AI student asked about it and the question ended blocked or unanswered: all of its elements,
+ *   even if the user never explained it. Otherwise "N개 막혔어요" could sit next to a 100% score.
+ * - Not covered (the user said nothing about it): none. Shown only as "다루지 못한 개념 N개".
+ * - Covered and the AI student asked about it: all of its elements. The student asked, so leaving
+ *   an element out (e.g. 선형 큐 in a 큐 question) is a real gap.
+ * - Covered but never asked: only the elements the user talked about (correct or wrong). Elements
+ *   they did not bring up are not counted against them.
  */
-export function understandingFrom(concepts: Verdict[][]): number | null {
+export function scoredElements(verdicts: Verdict[], asked: boolean, blocked = false): boolean[] {
+  if (blocked) return verdicts.map(() => true);
+  if (!isCovered(verdicts)) return verdicts.map(() => false);
+  return verdicts.map((v) => asked || v !== "absent");
+}
+
+/**
+ * Score: correct ÷ scored elements × 100 (see scoredElements). `concepts` is one verdict list per concept,
+ * `asked` whether the AI student asked about it (default: asked, i.e. every element of a covered concept counts).
+ * null = no concepts at all; 0 = none covered.
+ */
+export function understandingFrom(
+  concepts: Verdict[][],
+  asked: boolean[] = [],
+  blocked: boolean[] = [],
+): number | null {
   if (concepts.length === 0) return null;
-  const covered = concepts.filter(isCovered);
-  const total = covered.reduce((n, v) => n + v.length, 0);
+  let total = 0;
+  let correct = 0;
+  concepts.forEach((verdicts, i) => {
+    const scored = scoredElements(verdicts, asked[i] ?? true, blocked[i] ?? false);
+    verdicts.forEach((v, j) => {
+      if (!scored[j]) return;
+      total++;
+      if (v === "correct") correct++;
+    });
+  });
   if (total === 0) return 0;
-  const correct = covered.reduce((n, v) => n + v.filter((x) => x === "correct").length, 0);
   return Math.round((correct / total) * 100);
+}
+
+/** True when a question's concept names this card (spacing/punctuation ignored, either contains the other). */
+export function isAskedConcept(cardName: string, questionConcepts: (string | null | undefined)[]): boolean {
+  const name = loose(cardName);
+  if (!name) return false;
+  return questionConcepts.some((q) => {
+    const c = loose(q ?? "");
+    return c.length > 0 && (c.includes(name) || name.includes(c));
+  });
 }
 
 /** { covered_concepts, total_concepts } from stored concept_results (older reports without elements count as not covered). */
@@ -171,6 +224,19 @@ export function coverageOf(
     Array.isArray(c.elements) ? (c.elements as { verdict?: unknown }[]).some((e) => e?.verdict !== "absent") : c.status !== "missing"
   );
   return { covered_concepts: covered.length, total_concepts: list.length };
+}
+
+/**
+ * Stored concept_results for the report list: concepts the user talked about, plus concepts that count in
+ * the score anyway (a blocked question). Concepts that are neither are left to the coverage count.
+ */
+export function coveredOnly<T extends { status?: unknown; elements?: unknown }>(conceptResults: T[] | null | undefined): T[] {
+  const list = Array.isArray(conceptResults) ? conceptResults : [];
+  return list.filter((c) =>
+    Array.isArray(c.elements)
+      ? (c.elements as { verdict?: unknown; scored?: unknown }[]).some((e) => e?.verdict !== "absent" || e?.scored === true)
+      : c.status !== "missing"
+  );
 }
 
 /**
@@ -241,17 +307,29 @@ ${transcript}`,
 export function buildConceptResults(
   cards: ConceptCard[],
   judgements: ElementJudgement[],
+  /** Concepts the AI student's questions aimed at. Omitted = treat every concept as asked. */
+  questionConcepts?: (string | null | undefined)[],
+  /** Concepts of questions that ended blocked or unanswered. */
+  blockedConcepts: (string | null | undefined)[] = [],
 ): { conceptResults: ConceptResult[]; understanding: number | null } {
   const byKey = new Map(judgements.map((j) => [`${j.concept_id}\u0000${j.element_id}`, j]));
   const perConcept: Verdict[][] = [];
+  const perAsked: boolean[] = [];
+  const perBlocked: boolean[] = [];
 
   const conceptResults = withFallbackElements(cards).slice(0, 20).map((card) => {
-    const elements = card.elements.map((el) => {
+    const asked = questionConcepts === undefined || isAskedConcept(card.name, questionConcepts);
+    const verdictsOf = card.elements.map((el) => byKey.get(`${card.id}\u0000${el.id}`)?.verdict ?? "absent" as Verdict);
+    const blocked = isAskedConcept(card.name, blockedConcepts);
+    const scored = scoredElements(verdictsOf, asked, blocked);
+    const elements = card.elements.map((el, i) => {
       const j = byKey.get(`${card.id}\u0000${el.id}`);
-      return { id: el.id, text: el.text, verdict: j?.verdict ?? "absent" as Verdict, quote: j?.quote ?? "" };
+      return { id: el.id, text: el.text, verdict: verdictsOf[i], quote: j?.quote ?? "", scored: scored[i] };
     });
     const verdicts = elements.map((e) => e.verdict);
     perConcept.push(verdicts);
+    perAsked.push(asked);
+    perBlocked.push(blocked);
     const status = conceptStatus(verdicts);
 
     const listed = (v: Verdict) => card.elements.filter((_, i) => verdicts[i] === v).map((e) => e.text).join(" / ");
@@ -269,11 +347,13 @@ export function buildConceptResults(
       status,
       reason,
       evidence: page ? { page, quote: focus?.source_text ? focus.source_text.slice(0, 300) : null } : null,
+      asked,
+      blocked,
       elements,
     };
   });
 
-  return { conceptResults, understanding: understandingFrom(perConcept) };
+  return { conceptResults, understanding: understandingFrom(perConcept, perAsked, perBlocked) };
 }
 
 type Raw = {
@@ -291,7 +371,12 @@ const isCoveredResult = (c: ConceptResult) => isCovered(c.elements.map((e) => e.
 export async function generateReport(input: ReportInput): Promise<ReportResult> {
   const s = STUDENTS[input.student];
   const { judgements } = await judgeElements(input.concepts, input.dialogue);
-  const { conceptResults, understanding } = buildConceptResults(input.concepts, judgements);
+  const { conceptResults, understanding } = buildConceptResults(
+    input.concepts,
+    judgements,
+    input.questions.map((q) => q.concept),
+    input.questions.filter((q) => q.result === "blocked" || q.result === "pending").map((q) => q.concept),
+  );
 
   const raw = await ai.chatJson<Raw>(
     [
