@@ -86,6 +86,23 @@ export async function lessonState(admin: SupabaseClient, lessonId: string): Prom
   return stateOf((data ?? []) as { result: string }[]);
 }
 
+/**
+ * Follow-ups (re-asks) one question may get before the student gives up on it: the question is
+ * marked blocked (막힌 질문) and the next one is asked. Without a cap the student would keep asking
+ * until the answer is right, so no question could ever be blocked.
+ */
+export const MAX_FOLLOW_UPS = 2;
+
+/** Times the student has said this question so far (the first ask + follow-ups). */
+export async function timesAsked(admin: SupabaseClient, questionId: string): Promise<number> {
+  const { count } = await admin
+    .from("lesson_utterances")
+    .select("id", { count: "exact", head: true })
+    .eq("question_id", questionId)
+    .eq("speaker", "student");
+  return count ?? 0;
+}
+
 export type AskedQuestion = { id: string; seq: number; text: string; asked_at_sec: number };
 
 /**
