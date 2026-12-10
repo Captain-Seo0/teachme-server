@@ -1,15 +1,39 @@
 // Key concept extraction from a lesson's materials (REQ-16).
 import { ai } from "../ai.ts";
 
+export interface ConceptElement {
+  id: string;
+  text: string;
+  source_text: string;
+  page: number | null;
+}
+
 export interface ExtractedConcept {
   name: string;
   definition: string;
   source_text: string | null;
   page: number | null;
+  /** 2~4 required elements, each backed by a sentence that really is in the material. */
+  elements: ConceptElement[];
+  /** 1~2 mistakes students commonly make. */
+  misconceptions: { text: string }[];
 }
 
 const MAX_CONCEPTS = 12;
 const MAX_INPUT_CHARS = 24_000;
+const MIN_ELEMENTS = 2;
+const MAX_ELEMENTS = 4;
+const MAX_MISCONCEPTIONS = 2;
+const ELEMENT_IDS = ["A", "B", "C", "D"];
+
+type RawConcept = {
+  name?: unknown;
+  definition?: unknown;
+  source_text?: unknown;
+  page?: unknown;
+  elements?: { text?: unknown; source_text?: unknown; page?: unknown }[];
+  misconceptions?: { text?: unknown }[];
+};
 
 export async function extractConcepts(input: {
   subjectName: string;
@@ -22,7 +46,7 @@ export async function extractConcepts(input: {
     .slice(0, MAX_INPUT_CHARS);
   if (!material.trim()) return [];
 
-  const result = await ai.chatJson<{ concepts?: Partial<ExtractedConcept>[] }>(
+  const result = await ai.chatJson<{ concepts?: RawConcept[] }>(
     [
       {
         role: "system",
@@ -34,7 +58,12 @@ export async function extractConcepts(input: {
 - definition: 자료 내용으로 1~2문장 정의. 원인과 결과가 있으면 포함.
 - source_text: 근거가 되는 자료 문장을 그대로 짧게 인용 (80자 이내)
 - page: 근거가 있는 쪽 번호 ([p.N] 표시 기준)
-JSON 으로만 답: {"concepts":[{"name":"","definition":"","source_text":"","page":1}]}`,
+- elements: 이 개념을 제대로 설명하려면 반드시 말해야 하는 필수 요소 ${MIN_ELEMENTS}~${MAX_ELEMENTS}개. 서로 겹치지 않게 나눈다.
+  - text: 요소를 한 문장으로 요약
+  - source_text: 그 요소의 근거가 되는 자료 문장을 한 글자도 바꾸지 말고 그대로 복사 (100자 이내, 요약·생략 표시(...) 금지)
+  - page: 그 문장이 있는 쪽 번호
+- misconceptions: 학생들이 이 개념에서 자주 하는 오개념 1~${MAX_MISCONCEPTIONS}개. text 는 "~라고 잘못 설명한다" 꼴의 한 문장.
+JSON 으로만 답: {"concepts":[{"name":"","definition":"","source_text":"","page":1,"elements":[{"text":"","source_text":"","page":1}],"misconceptions":[{"text":""}]}]}`,
       },
       {
         role: "user",
@@ -45,21 +74,57 @@ JSON 으로만 답: {"concepts":[{"name":"","definition":"","source_text":"","pa
 ${material}`,
       },
     ],
-    { temperature: 0.2, maxTokens: 2500, timeoutMs: 60_000 },
+    { temperature: 0, maxTokens: 6000, timeoutMs: 90_000 },
   );
 
+  return normalizeConcepts(result.concepts ?? [], material);
+}
+
+function squash(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function toPage(value: unknown): number | null {
+  return Number.isInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
+}
+
+/**
+ * Validates the model output. An element whose source_text is not really in the material is dropped,
+ * and a concept left with fewer than 2 elements is dropped. Exported for tests.
+ */
+export function normalizeConcepts(raw: RawConcept[], material: string): ExtractedConcept[] {
+  const haystack = squash(material);
   const seen = new Set<string>();
-  return (result.concepts ?? [])
-    .map((c) => ({
-      name: String(c.name ?? "").trim().slice(0, 100),
-      definition: String(c.definition ?? "").trim(),
+  const out: ExtractedConcept[] = [];
+
+  for (const c of raw) {
+    const name = String(c?.name ?? "").trim().slice(0, 100);
+    const definition = String(c?.definition ?? "").trim();
+    if (!name || !definition || seen.has(name)) continue;
+
+    const elements: ConceptElement[] = [];
+    for (const e of c.elements ?? []) {
+      const text = String(e?.text ?? "").trim();
+      const quote = squash(String(e?.source_text ?? ""));
+      if (!text || !quote || !haystack.includes(quote)) continue;
+      if (elements.length >= MAX_ELEMENTS) break;
+      elements.push({ id: ELEMENT_IDS[elements.length], text, source_text: quote.slice(0, 300), page: toPage(e.page) });
+    }
+    if (elements.length < MIN_ELEMENTS) continue;
+
+    seen.add(name);
+    out.push({
+      name,
+      definition,
       source_text: c.source_text ? String(c.source_text).trim().slice(0, 300) : null,
-      page: Number.isInteger(Number(c.page)) && Number(c.page) > 0 ? Number(c.page) : null,
-    }))
-    .filter((c) => {
-      if (!c.name || !c.definition || seen.has(c.name)) return false;
-      seen.add(c.name);
-      return true;
-    })
-    .slice(0, MAX_CONCEPTS);
+      page: toPage(c.page),
+      elements,
+      misconceptions: (c.misconceptions ?? [])
+        .map((m) => ({ text: String(m?.text ?? "").trim().slice(0, 300) }))
+        .filter((m) => m.text)
+        .slice(0, MAX_MISCONCEPTIONS),
+    });
+    if (out.length >= MAX_CONCEPTS) break;
+  }
+  return out;
 }
