@@ -5,7 +5,7 @@ import type { SupabaseClient } from "npm:@supabase/supabase-js@2";
 
 import { AI_MODELS } from "../_shared/ai.ts";
 import { AppError, jsonResponse } from "../_shared/errors.ts";
-import { coverageOf, generateReport } from "../_shared/prompts/report.ts";
+import { coverageOf, coveredOnly, generateReport } from "../_shared/prompts/report.ts";
 import { STUDENTS } from "../_shared/prompts/student.ts";
 
 import { elapsedSec, type LessonRow, loadLesson, PLANNED_QUESTIONS, readJson, requireLessonId } from "./context.ts";
@@ -69,7 +69,7 @@ async function buildReport(admin: SupabaseClient, lesson: LessonRow & { ai_stude
     const [{ data: questions }, { data: utterances }, { data: concepts }, { data: chunks }] = await Promise.all([
       admin
         .from("lesson_questions")
-        .select("id, seq, text, asked_at_sec, my_answer, hint_used")
+        .select("id, seq, text, concept, result, asked_at_sec, my_answer, hint_used")
         .eq("lesson_id", lesson.id)
         .order("seq"),
       admin
@@ -128,6 +128,8 @@ async function buildReport(admin: SupabaseClient, lesson: LessonRow & { ai_stude
         askedAtSec: q.asked_at_sec,
         myAnswer: q.my_answer,
         hintUsed: q.hint_used,
+        concept: q.concept,
+        result: q.result,
       })),
       explanation: talk.map((u) => ({ startSec: u.start_sec, text: u.text })),
       dialogue: everything.map((u) => ({ speaker: u.speaker === "teacher" ? "teacher" as const : "student" as const, text: u.text })),
@@ -203,7 +205,8 @@ export async function handleReport(req: Request): Promise<Response> {
         hint_used: q.hint_used,
       })),
       weak_concepts: report.weak_concepts,
-      concept_results: report.concept_results,
+      // Only the concepts the user talked about; the rest is the count in coverage ("다루지 못한 개념 N개").
+      concept_results: coveredOnly(report.concept_results),
       coverage: coverageOf(report.concept_results),
       summary: report.summary,
     },

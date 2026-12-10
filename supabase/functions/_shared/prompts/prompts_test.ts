@@ -6,7 +6,10 @@ import { ai } from "../ai.ts";
 import { normalizeConcepts } from "./concepts.ts";
 import {
   buildConceptResults,
+  coveredOnly,
   coverageOf,
+  isAskedConcept,
+  scoredElements,
   isFiller,
   type ConceptCard,
   conceptStatus,
@@ -142,7 +145,7 @@ Deno.test("concept results keep the old fields and add elements", () => {
   ]);
   assertEquals(conceptResults[0].status, "vague");
   assertEquals(conceptResults[0].evidence, { page: 2, quote: "음성 피드백" });
-  assertEquals(conceptResults[0].elements[0], { id: "A", text: "내부 환경을 일정하게 유지한다", verdict: "correct", quote: "일정하게 유지" });
+  assertEquals(conceptResults[0].elements[0], { id: "A", text: "내부 환경을 일정하게 유지한다", verdict: "correct", quote: "일정하게 유지" , scored: true });
   assertEquals(understanding, 50);
 });
 
@@ -292,6 +295,47 @@ Deno.test("student nudge: falls back to a fixed line and picks the task by reaso
   assertEquals(system.includes("반례는요?"), true);
   const silence = await generateStudentNudge({ ...input, reason: "silence", pendingQuestion: null });
   assertEquals(silence.line, "선생님, 그다음은요?");
+});
+
+Deno.test("score: unasked concepts count only what the user said; asked concepts count every element", () => {
+  const v = (s: string) => [...s].map((c) => ({ c: "correct", w: "wrong", a: "absent" })[c] as Verdict);
+  // 큐 (asked): correct, absent → 1/2. 스택 (not asked): correct, absent, absent → 1/1. Not covered: ignored.
+  assertEquals(understandingFrom([v("ca"), v("caa"), v("aa")], [true, false, true]), 67);
+  assertEquals(understandingFrom([v("ca"), v("caa")], [false, false]), 100);
+  assertEquals(understandingFrom([v("ca")]), 50); // default: asked
+  assertEquals(scoredElements(v("cwa"), false), [true, true, false]);
+  assertEquals(scoredElements(v("aa"), true), [false, false]);
+});
+
+Deno.test("asked concept matching ignores spacing and accepts either containing the other", () => {
+  assertEquals(isAskedConcept("원형 큐", ["원형큐의 장점"]), true);
+  assertEquals(isAskedConcept("큐", [null, "스택"]), false);
+  assertEquals(isAskedConcept("선형 큐", ["큐"]), true);
+});
+
+Deno.test("report response lists only covered concepts", () => {
+  const list = [
+    { concept: "A", status: "missing", elements: [{ verdict: "absent" }] },
+    { concept: "B", status: "vague", elements: [{ verdict: "correct" }, { verdict: "absent" }] },
+    { concept: "C", status: "missing" },
+  ];
+  assertEquals(coveredOnly(list).map((c) => c.concept), ["B"]);
+});
+
+Deno.test("score: a blocked question's concept counts even if the user never explained it", () => {
+  const v = (s: string) => [...s].map((c) => ({ c: "correct", w: "wrong", a: "absent" })[c] as Verdict);
+  // 큐: all correct (2/2). 스택: asked and blocked, nothing said (0/2) → 2/4 = 50, not 100.
+  assertEquals(understandingFrom([v("cc"), v("aa")], [true, true], [false, true]), 50);
+  assertEquals(understandingFrom([v("cc"), v("aa")], [true, true]), 100);
+  assertEquals(scoredElements(v("aa"), true, true), [true, true]);
+});
+
+Deno.test("report list keeps blocked concepts that count in the score", () => {
+  const list = [
+    { concept: "A", status: "missing", elements: [{ verdict: "absent", scored: true }] },
+    { concept: "B", status: "missing", elements: [{ verdict: "absent", scored: false }] },
+  ];
+  assertEquals(coveredOnly(list).map((c) => c.concept), ["A"]);
 });
 
 Deno.test("student turn: understood carries the next question only while questions are left", async () => {
