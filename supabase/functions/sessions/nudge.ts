@@ -1,7 +1,8 @@
 // POST /sessions/nudge — the AI student speaks first.
 //   reason "opening": right after the countdown, when no question has been asked yet.
 //   reason "silence": the user has been quiet for a while (the app decides when).
-// With an unanswered question, "silence" re-asks it more simply (same question row).
+// With an unanswered question, "silence" re-asks it more simply (same question row); once it has
+// had MAX_FOLLOW_UPS follow-ups, it is marked blocked and the student moves on to a new question.
 // Otherwise a new question row is created, up to PLANNED_QUESTIONS.
 
 import { AppError, jsonResponse } from "../_shared/errors.ts";
@@ -13,14 +14,17 @@ import {
   insertQuestion,
   lessonState,
   loadLesson,
+  MAX_FOLLOW_UPS,
   PLANNED_QUESTIONS,
   readJson,
   requireLessonId,
   searchEvidence,
   stateOf,
+  timesAsked,
 } from "./context.ts";
 
 const HISTORY_SIZE = 12;
+
 
 export async function handleNudge(req: Request): Promise<Response> {
   const body = await readJson(req);
@@ -34,7 +38,17 @@ export async function handleNudge(req: Request): Promise<Response> {
     .eq("lesson_id", lesson.id)
     .order("seq");
   const questions = (questionRows ?? []) as { id: string; seq: number; text: string; result: string }[];
-  const pending = [...questions].reverse().find((q) => q.result === "pending") ?? null;
+  let pending = [...questions].reverse().find((q) => q.result === "pending") ?? null;
+
+  // Moving on: the question already had MAX_FOLLOW_UPS follow-ups (by voice or silence) and still no answer.
+  // It is marked blocked (막힌 질문) and the student asks the next one, so the lesson never stalls.
+  if (reason === "silence" && pending) {
+    if ((await timesAsked(admin, pending.id)) > MAX_FOLLOW_UPS) {
+      await admin.from("lesson_questions").update({ result: "blocked" }).eq("id", pending.id);
+      pending.result = "blocked";
+      pending = null;
+    }
+  }
 
   // Opening only once; later calls (e.g. re-entering the screen) do nothing.
   if ((reason === "opening" && questions.length > 0) || (!pending && questions.length >= PLANNED_QUESTIONS)) {

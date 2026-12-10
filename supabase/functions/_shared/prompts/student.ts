@@ -65,6 +65,8 @@ export interface StudentTurn {
 export async function generateStudentTurn(input: StudentTurnInput): Promise<StudentTurn> {
   const s = STUDENTS[input.student];
   const canAsk = input.askedCount < input.plannedCount;
+  // One question at a time: while one waits, "question" only follows up on it (same question).
+  const pending = input.pendingQuestion;
   const mustReact = (input.turnsSinceStudent ?? 0) >= MUST_REACT_AFTER;
   const evidence = input.evidence.length
     ? input.evidence.map((e) => `[p.${e.page}] ${e.content}`).join("\n")
@@ -88,10 +90,16 @@ ${ROLE_RULES}
             ? `\n  understood 일 때는 리액션 바로 뒤에 이어서 할 다음 질문도 next_question 에 쓴다. 아직 다루지 않은 개념 하나를 [교재 근거] 안에서 고르고, next_concept 에 그 개념명을 쓴다.`
             : ""
         }
-- "question": 설명에 빈틈, 모호함, 오개념, 인과관계 누락이 있다. line 에 질문.${canAsk ? "" : " (질문 수를 다 써서 지금은 question 금지)"}
+${
+          pending
+            ? `- "question": 대기 중인 내 질문("${pending}")에 대한 설명이 아직 부족하거나 틀렸다. line 에 그 질문 안에서 되묻는 말 (더 쉽게 묻기, 빠진 부분 짚기, 반례 던지기). 대기 중인 질문과 다른 주제로 새 질문을 하지 않는다.`
+            : `- "question": 설명에 빈틈, 모호함, 오개념, 인과관계 누락이 있다. line 에 질문.${canAsk ? "" : " (질문 수를 다 써서 지금은 question 금지)"}`
+        }
 이미 한 질문은 반복하지 않는다.${
           mustReact
-            ? `\n지금은 선생님이 한참 설명만 했다. 이번에는 listening 을 고르지 말고 ${input.pendingQuestion ? "understood 또는 " : ""}${canAsk ? "question" : "understood"} 중 하나를 고른다.`
+            ? `\n지금은 선생님이 한참 설명만 했다. 이번에는 listening 을 고르지 말고 ${
+              pending ? "understood 또는 question(되묻기)" : canAsk ? "question" : "understood"
+            } 중 하나를 고른다.`
             : ""
         }
 JSON 으로만 답: {"action":"question|understood|listening","line":"","concept":"질문이 겨냥한 개념명 또는 빈 문자열"${
@@ -122,7 +130,7 @@ ${input.askedQuestions?.map((q) => `- ${q}`).join("\n") || "(없음)"}
   let action: StudentTurn["action"] = result.action === "question" || result.action === "understood"
     ? result.action
     : "listening";
-  if (action === "question" && (!canAsk || !line)) action = "listening";
+  if (action === "question" && (!line || (!pending && !canAsk))) action = "listening";
   return {
     action,
     line: action === "understood" && !line ? "아하! 이해했어요" : line,

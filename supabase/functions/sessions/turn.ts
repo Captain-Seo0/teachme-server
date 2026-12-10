@@ -8,6 +8,8 @@ import {
   conceptNames,
   insertQuestion,
   lessonState,
+  MAX_FOLLOW_UPS,
+  timesAsked,
   loadLesson,
   PLANNED_QUESTIONS,
   requireLessonId,
@@ -147,7 +149,7 @@ export async function handleTurn(req: Request): Promise<Response> {
   // ---- this explanation answers the latest pending question, if any ----
   const { data: pending } = await admin
     .from("lesson_questions")
-    .select("id, text, my_answer")
+    .select("id, seq, text, my_answer")
     .eq("lesson_id", lesson.id)
     .eq("result", "pending")
     .order("seq", { ascending: false })
@@ -249,6 +251,46 @@ export async function handleTurn(req: Request): Promise<Response> {
     // Saved now, shown by the app right after the reaction (UNDERSTOOD_SHOW_MS ≈ 3 s).
     const nextQuestion = next ? await insertQuestion(admin, lesson, next, input.endSec + 3) : null;
     return respond({ type: "understood", text: turn.line, next_question: nextQuestion });
+  }
+
+  if (turn.action === "question" && pending && (await timesAsked(admin, pending.id)) > MAX_FOLLOW_UPS) {
+    // Follow-ups used up and still not explained: blocked, and the student moves on to the next question.
+    await admin.from("lesson_questions").update({ result: "blocked" }).eq("id", pending.id);
+    let next = null;
+    if (asked < PLANNED_QUESTIONS) {
+      try {
+        next = await generateStudentNudge({
+          student: lesson.ai_student,
+          subjectName: lesson.subject_name,
+          reason: "silence",
+          concepts,
+          evidence,
+          history,
+          pendingQuestion: null,
+          askedQuestions,
+        });
+      } catch (err) {
+        console.warn("sessions: next question failed", err);
+      }
+    }
+    const q = next ? await insertQuestion(admin, lesson, next, input.endSec) : null;
+    return respond(q ? { type: "question", question: q } : { type: "listening" });
+  }
+
+  if (turn.action === "question" && pending) {
+    // One question at a time: a follow-up stays on the waiting question (same row, count unchanged).
+    await admin.from("lesson_utterances").insert({
+      lesson_id: lesson.id,
+      user_id: lesson.user_id,
+      speaker: "student",
+      text: turn.line,
+      start_sec: input.endSec,
+      question_id: pending.id,
+    });
+    return respond({
+      type: "question",
+      question: { id: pending.id, seq: pending.seq, text: turn.line, asked_at_sec: input.endSec },
+    });
   }
 
   if (turn.action === "question") {

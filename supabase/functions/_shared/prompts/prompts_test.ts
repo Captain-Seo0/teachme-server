@@ -303,3 +303,14 @@ Deno.test("student turn: understood carries the next question only while questio
   stubChat({ action: "understood", line: "아하!" });
   assertEquals((await generateStudentTurn(base)).next, null);
 });
+
+Deno.test("student turn: with a waiting question, question is a follow-up, never a new topic", async () => {
+  let system = "";
+  ai.chatJson = <T>(messages: { content: unknown }[]) => {
+    system = String(messages[0].content);
+    return Promise.resolve({ action: "question", line: "그럼 꽉 차면요?" } as T);
+  };
+  const r = await generateStudentTurn({ ...base, pendingQuestion: "원형 큐는 왜 써요?", askedCount: 12 });
+  assertEquals(r.action, "question"); // follow-up is allowed even with no questions left
+  assertEquals(system.includes("다른 주제로 새 질문을 하지 않는다"), true);
+});
