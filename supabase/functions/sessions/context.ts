@@ -63,6 +63,72 @@ export async function loadLesson(req: Request, lessonId: string): Promise<Sessio
   return { lesson: lesson as SessionContext["lesson"], admin: createAdminClient() };
 }
 
+/**
+ * Where the lesson stands, sent with every turn/nudge so the app only renders it:
+ * asking = a question waits for an answer, listening = the user explains freely,
+ * finished = all planned questions were asked and answered (the app shows the end notice).
+ */
+export type LessonState = { phase: "asking" | "listening" | "finished"; asked: number; planned: number };
+
+export function stateOf(questions: { result: string }[]): LessonState {
+  const asked = questions.length;
+  const phase = questions.some((q) => q.result === "pending")
+    ? "asking"
+    : asked >= PLANNED_QUESTIONS
+    ? "finished"
+    : "listening";
+  return { phase, asked, planned: PLANNED_QUESTIONS };
+}
+
+export async function lessonState(admin: SupabaseClient, lessonId: string): Promise<LessonState> {
+  const { data, error } = await admin.from("lesson_questions").select("result").eq("lesson_id", lessonId);
+  if (error) throw error;
+  return stateOf((data ?? []) as { result: string }[]);
+}
+
+export type AskedQuestion = { id: string; seq: number; text: string; asked_at_sec: number };
+
+/**
+ * Saves a new student question (row + utterance) with the next free seq.
+ * Null when the planned count is used up (also when a parallel request took the last seq).
+ */
+export async function insertQuestion(
+  admin: SupabaseClient,
+  lesson: LessonRow,
+  q: { line: string; concept: string | null },
+  atSec: number,
+): Promise<AskedQuestion | null> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { data: last } = await admin
+      .from("lesson_questions")
+      .select("seq")
+      .eq("lesson_id", lesson.id)
+      .order("seq", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    const seq = (last?.seq ?? 0) + 1;
+    if (seq > PLANNED_QUESTIONS) return null;
+    const { data, error } = await admin
+      .from("lesson_questions")
+      .insert({ lesson_id: lesson.id, user_id: lesson.user_id, seq, text: q.line, concept: q.concept, asked_at_sec: atSec })
+      .select("id, seq, text, asked_at_sec")
+      .single();
+    if (error?.code === "23505") continue; // another request took this seq: read again
+    if (error) throw error;
+    const { error: utterError } = await admin.from("lesson_utterances").insert({
+      lesson_id: lesson.id,
+      user_id: lesson.user_id,
+      speaker: "student",
+      text: data.text,
+      start_sec: atSec,
+      question_id: data.id,
+    });
+    if (utterError) throw utterError;
+    return data as AskedQuestion;
+  }
+  return null;
+}
+
 export function elapsedSec(lesson: LessonRow, now = Date.now()): number {
   if (!lesson.started_at) return 0;
   return Math.max(0, Math.round((now - Date.parse(lesson.started_at)) / 1000));
