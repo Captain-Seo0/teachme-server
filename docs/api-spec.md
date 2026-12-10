@@ -372,6 +372,7 @@ AI 학생이 먼저 말을 건다. 앱이 호출 시점을 정한다(카운트�
     "weak_concepts": [
       { "concept": "삼투압과 혈장 농도 조절", "feedback": "‘삼투압과 혈장 농도 조절’ 과정에서 ...", "needs_review": true, "evidence": { "page": 3, "quote": "..." } }
     ],
+    "coverage": { "covered_concepts": 3, "total_concepts": 5 },
     "concept_results": [
       {
         "concept": "항상성", "status": "vague", "reason": "...", "evidence": { "page": 1, "quote": "..." },
@@ -386,9 +387,11 @@ AI 학생이 먼저 말을 건다. 앱이 호출 시점을 정한다(카운트�
 }
 ```
 
-- `understanding`: 개념 카드 요소 판정으로 계산한다. 전체 correct 요소 수 ÷ 전체 요소 수 × 100(반올림). 같은 수업은 다시 열어도 같은 값(REQ-44).
+- `understanding`: **교사가 다룬 개념**만 기준으로 계산한다. 다룬 개념 = 요소 중 `absent`가 아닌 판정이 하나라도 있는 개념. 점수 = (다룬 개념의 `correct` 요소 수) ÷ (다룬 개념의 전체 요소 수) × 100(반올림). 예: 다룬 개념 3개(요소 6개) 중 3개 맞음 → 50. 다룬 개념이 0개면 0점이고 `summary`는 "교재와 맞닿은 설명이 없어요.". 같은 수업은 다시 열어도 같은 값(REQ-44). (개념 카드가 아예 없는 수업만 예전처럼 모델 추정치를 쓴다. 이 경우는 위 기준이 아니다.)
+- `coverage`: `{ covered_concepts, total_concepts }`. `concept_results`에서 계산하며 "N개 개념 중 M개를 설명했어요" 표시에 쓴다. 저장 컬럼은 없다.
 - `concept_results[].elements`: 요소별 판정 `{id, text, verdict, quote}`. `verdict`는 `correct`(교재와 같은 뜻) / `wrong`(교재와 반대·모순) / `absent`(말하지 않음). `quote`는 사용자가 실제로 한 말이며, 발화에 없는 인용이면 서버가 `absent`로 강등한다. 기존 필드만 써도 그대로 동작한다.
-- `concept_results[].status`는 모델이 아니라 서버 규칙으로 정한다: `wrong`이 하나라도 있으면 `misconception`, 모두 `correct`면 `correct`, 일부만 `correct`면 `vague`, 모두 `absent`면 `missing`. `weak_concepts`는 `correct`가 아닌 개념에서만 고른다.
+- `concept_results[].status`는 모델이 아니라 서버 규칙으로 정한다: `wrong`이 하나라도 있으면 `misconception`, 모두 `correct`면 `correct`, 일부만 `correct`면 `vague`, 모두 `absent`면 `missing`. `concept_results`에는 안 말한 개념(`missing`)도 모두 들어가지만, `weak_concepts`는 다룬 개념 중 `correct`가 아닌 것에서만 고른다.
+- 판정은 교사와 AI 학생의 발화를 시간순으로 모두 보고 한다(학생 발화는 맥락용, 인용 근거 아님). 같은 요소를 여러 번 말했으면 마지막 설명 기준이라 이후 정정하면 `wrong`이 아니다. 음성 인식 오류는 이후 고쳐 말했거나 문맥상 분명할 때만 보정한다. `quote`는 교사 발화 하나 안에 있어야 하고(공백·구두점 무시), 아니면 `absent`로 강등된다. "어..." 같은 필러 발화는 판정에서 제외한다.
 - 카드가 없는 옛 개념은 `definition`을 요소 1개로 보고 같은 방식으로 판정한다.
 - 질문 타임라인(REQ-46): `questions`를 `seq` 순서대로 그리고 `result = blocked`를 빨간 칸으로 표시한다. 칸을 누르면 `my_answer`를 보여준다.
 - 설명을 하나도 안 하고 끝내면 AI 호출 없이 이해도 0으로 완료된다.

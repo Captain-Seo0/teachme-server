@@ -137,6 +137,9 @@ async function chatJson<T>(messages: unknown[], options: ChatJsonOptions = {}): 
   );
   const data = await res.json();
   const content: string = data?.choices?.[0]?.message?.content ?? "";
+  if (data?.choices?.[0]?.finish_reason === "length") {
+    console.warn(`ai: chat response was cut off by max_tokens (${options.maxTokens ?? 800})`);
+  }
   try {
     return JSON.parse(content) as T;
   } catch {

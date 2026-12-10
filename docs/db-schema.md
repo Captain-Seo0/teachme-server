@@ -319,7 +319,7 @@ AI 분석 리포트(비동기 job, 수업당 1개).
 | `status` | `lesson_report_status` | not null, default `pending` | |
 | `understanding` | integer | 0~100, `done`이면 필수 | AI 학생 이해도 |
 | `unit_title` | text | null 허용 | 교재로 추정한 단원명 |
-| `concept_results` | jsonb | not null, default `[]` | `[{concept, status, reason, evidence, elements}]`, status = correct/vague/missing/misconception(요소 판정에서 코드가 계산), `elements` = `[{id, text, verdict, quote}]`, verdict = correct/wrong/absent |
+| `concept_results` | jsonb | not null, default `[]` | `[{concept, status, reason, evidence, elements}]`, status = correct/vague/missing/misconception(요소 판정에서 코드가 계산), `elements` = `[{id, text, verdict, quote}]`, verdict = correct/wrong/absent. 안 말한 개념도 `missing`으로 들어간다. `understanding`은 다룬 개념(요소 중 `absent`가 아닌 것이 있는 개념)만으로 계산 |
 | `weak_concepts` | jsonb | not null, default `[]` | 부족한 개념 카드 최대 2개 `[{concept, feedback, needs_review, evidence}]` |
 | `summary` | text | null 허용 | 한 문장 총평 |
 | `model` | text | null 허용 | 생성 모델 |
