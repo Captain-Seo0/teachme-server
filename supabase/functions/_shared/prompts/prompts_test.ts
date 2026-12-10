@@ -6,6 +6,8 @@ import { ai } from "../ai.ts";
 import { normalizeConcepts } from "./concepts.ts";
 import {
   buildConceptResults,
+  coverageOf,
+  isFiller,
   type ConceptCard,
   conceptStatus,
   judgeElements,
@@ -56,11 +58,19 @@ Deno.test("concept status follows the rule, not the model", () => {
   assertEquals(conceptStatus(["absent", "absent"]), "missing");
 });
 
-Deno.test("understanding is the share of correct elements", () => {
-  const v = (s: string): Verdict[] => s.split("").map((c) => (c === "c" ? "correct" : c === "w" ? "wrong" : "absent"));
-  assertEquals(understandingFrom(v("ccccwaa")), 57); // 4 of 7
-  assertEquals(understandingFrom(v("cc")), 100);
-  assertEquals(understandingFrom([]), null);
+const v = (str: string): Verdict[] => str.split("").map((c) => (c === "c" ? "correct" : c === "w" ? "wrong" : "absent"));
+
+Deno.test("understanding counts only the concepts the teacher covered", () => {
+  // 3 covered concepts (6 elements, 3 correct) + 1 concept never mentioned
+  assertEquals(understandingFrom([v("cw"), v("ca"), v("ac"), v("aaa")]), 50);
+  assertEquals(understandingFrom([v("cc")]), 100);
+  assertEquals(understandingFrom([v("aa"), v("aaa")]), 0); // nothing covered
+  assertEquals(understandingFrom([]), null); // no concepts at all
+});
+
+Deno.test("filler-only utterances are recognised", () => {
+  assertEquals(["어...", "음", "어어, 음.", "  "].map(isFiller), [true, true, true, true]);
+  assertEquals(["어 항상성은", "음성 피드백"].map(isFiller), [false, false]);
 });
 
 const cards: ConceptCard[] = [
@@ -76,11 +86,11 @@ const cards: ConceptCard[] = [
   },
 ];
 
-Deno.test("a verdict without a matching quote is forced to absent", () => {
-  const talk = "항상성은 몸 안   환경을 일정하게 유지하는 거야";
+Deno.test("a quote must sit inside one teacher utterance, else the verdict is forced to absent", () => {
+  const talk = ["항상성은 몸 안   환경을 일정하게 유지하는 거야.", "그리고 음성 피드백으로 조절해"];
   const { judgements, demoted } = validateJudgements(
     [
-      { concept_id: "c1", element_id: "A", verdict: "correct", quote: "몸 안 환경을 일정하게 유지하는 거야" }, // spaces differ only
+      { concept_id: "c1", element_id: "A", verdict: "correct", quote: "몸 안 환경을 일정하게 유지하는 거야" }, // spacing/punctuation differ only
       { concept_id: "c1", element_id: "B", verdict: "wrong", quote: "양성 피드백으로 조절해" }, // never said
     ],
     cards,
@@ -88,22 +98,41 @@ Deno.test("a verdict without a matching quote is forced to absent", () => {
   );
   assertEquals(judgements.map((j) => j.verdict), ["correct", "absent"]);
   assertEquals(demoted, 1);
+  // a quote glued from two utterances does not count
+  const glued = validateJudgements(
+    [{ concept_id: "c1", element_id: "A", verdict: "correct", quote: "일정하게 유지하는 거야 그리고 음성 피드백으로" }],
+    cards,
+    talk,
+  );
+  assertEquals(glued.judgements[0].verdict, "absent");
+  assertEquals(glued.demoted, 1);
   // empty quote and omitted elements are absent too
   const empty = validateJudgements([{ concept_id: "c1", element_id: "A", verdict: "correct", quote: "" }], cards, talk);
   assertEquals(empty.judgements.map((j) => j.verdict), ["absent", "absent"]);
   assertEquals(empty.demoted, 1);
 });
 
-Deno.test("judgeElements applies the quote check to the model's answer", async () => {
-  stubChat({
-    judgements: [
-      { concept_id: "c1", element_id: "A", verdict: "correct", quote: "일정하게 유지하는 거야" },
-      { concept_id: "c1", element_id: "B", verdict: "correct", quote: "지어낸 말" },
-    ],
-  });
-  const r = await judgeElements(cards, "항상성은 몸 안 환경을 일정하게 유지하는 거야");
+Deno.test("judgeElements: student lines are context only and fillers are left out", async () => {
+  let user = "";
+  ai.chatJson = <T>(messages: { content: unknown }[]) => {
+    user = String(messages[1].content);
+    return Promise.resolve({
+      judgements: [
+        { concept_id: "c1", element_id: "A", verdict: "correct", quote: "일정하게 유지하는 거야" },
+        { concept_id: "c1", element_id: "B", verdict: "correct", quote: "음성 피드백이 뭐예요" }, // the student's words
+      ],
+    } as T);
+  };
+  const r = await judgeElements(cards, [
+    { speaker: "teacher", text: "어..." },
+    { speaker: "teacher", text: "항상성은 몸 안 환경을 일정하게 유지하는 거야" },
+    { speaker: "student", text: "음성 피드백이 뭐예요?" },
+  ]);
   assertEquals(r.judgements.map((j) => j.verdict), ["correct", "absent"]);
   assertEquals(r.demoted, 1);
+  assertEquals(user.includes("[교사#1] 항상성은"), true);
+  assertEquals(user.includes("[학생] 음성 피드백이 뭐예요?"), true);
+  assertEquals(user.includes("어..."), false);
 });
 
 Deno.test("concept results keep the old fields and add elements", () => {
@@ -120,7 +149,7 @@ Deno.test("concept results keep the old fields and add elements", () => {
 Deno.test("an old concept without cards is judged by its definition as one element", async () => {
   const old: ConceptCard[] = [{ id: "o1", name: "삼투", definition: "물이 농도 낮은 쪽에서 높은 쪽으로 이동", page: 3, elements: [] }];
   stubChat({ judgements: [{ concept_id: "o1", element_id: "A", verdict: "correct", quote: "농도 낮은 쪽에서 높은 쪽" }] });
-  const r = await judgeElements(old, "물은 농도 낮은 쪽에서 높은 쪽으로 가");
+  const r = await judgeElements(old, [{ speaker: "teacher", text: "물은 농도 낮은 쪽에서 높은 쪽으로 가" }]);
   assertEquals(r.judgements, [{ concept_id: "o1", element_id: "A", verdict: "correct", quote: "농도 낮은 쪽에서 높은 쪽" }]);
   const built = buildConceptResults(old, r.judgements);
   assertEquals(built.conceptResults[0].status, "correct");
@@ -146,7 +175,7 @@ Deno.test("concept cards: source sentences match despite line breaks, marks and 
 
 Deno.test("concept cards: a concept with one or zero valid elements is kept, valid ones first", () => {
   const material = "[p.1]\n항상성은 내부 환경을 일정하게 유지하는 것이다. 음성 피드백이 작동한다.";
-  const stats = { received: 0, kept: 0, droppedElements: 0, withoutElements: 0 };
+  const stats = { received: 0, kept: 0, droppedElements: 0, withoutElements: 0, elementCounts: {}, misconceptions: 0 };
   const out = normalizeConcepts(
     [
       { name: "없음", definition: "d0", elements: [{ text: "x", source_text: "교재에 없는 문장" }] },
@@ -163,7 +192,14 @@ Deno.test("concept cards: a concept with one or zero valid elements is kept, val
   );
   assertEquals(out.map((c) => [c.name, c.elements.length]), [["하나", 1], ["둘", 2], ["없음", 0]]);
   assertEquals(out[0].elements[0].id, "A");
-  assertEquals(stats, { received: 4, kept: 3, droppedElements: 2, withoutElements: 1 });
+  assertEquals(stats, {
+    received: 4,
+    kept: 3,
+    droppedElements: 2,
+    withoutElements: 1,
+    elementCounts: { 0: 1, 1: 1, 2: 1, 3: 0, 4: 0 },
+    misconceptions: 0,
+  });
 });
 
 Deno.test("normalizeReport keeps code-computed results and only lets non-correct concepts be weak", () => {
@@ -193,6 +229,36 @@ Deno.test("normalizeReport keeps code-computed results and only lets non-correct
     { seq: 2, result: "blocked", myAnswer: "" },
   ]);
   assertEquals(r.weakConcepts.map((w) => w.concept), ["항상성"]);
+});
+
+Deno.test("a concept the teacher never mentioned is missing but never weak; coverage counts the rest", () => {
+  const two: ConceptCard[] = [
+    cards[0],
+    { id: "c2", name: "삼투", definition: "d", page: 3, elements: [{ id: "A", text: "t", source_text: "s", page: 3 }] },
+  ];
+  const { conceptResults, understanding } = buildConceptResults(two, [
+    { concept_id: "c1", element_id: "A", verdict: "correct", quote: "일정하게 유지" },
+    { concept_id: "c1", element_id: "B", verdict: "absent", quote: "" },
+    { concept_id: "c2", element_id: "A", verdict: "absent", quote: "" },
+  ]);
+  assertEquals(conceptResults.map((c) => c.status), ["vague", "missing"]); // both stay in concept_results
+  assertEquals(understanding, 50); // only c1 counts: 1 of 2
+  const r = normalizeReport(
+    { weak_concepts: [{ concept: "삼투", feedback: "f" }, { concept: "항상성", feedback: "g" }] },
+    [],
+    conceptResults,
+    understanding,
+  );
+  assertEquals(r.weakConcepts.map((w) => w.concept), ["항상성"]);
+  assertEquals(coverageOf(conceptResults), { covered_concepts: 1, total_concepts: 2 });
+});
+
+Deno.test("nothing covered: score 0 and the fixed summary, whatever the model says", () => {
+  const { conceptResults, understanding } = buildConceptResults(cards, []);
+  assertEquals(understanding, 0);
+  const r = normalizeReport({ summary: "잘했어요", understanding: 90 }, [], conceptResults, understanding);
+  assertEquals([r.understanding, r.summary], [0, "교재와 맞닿은 설명이 없어요."]);
+  assertEquals(coverageOf(conceptResults), { covered_concepts: 0, total_concepts: 1 });
 });
 
 Deno.test("normalizeReport clamps the model's understanding when there are no concepts", () => {

@@ -5,7 +5,7 @@ import type { SupabaseClient } from "npm:@supabase/supabase-js@2";
 
 import { AI_MODELS } from "../_shared/ai.ts";
 import { AppError, jsonResponse } from "../_shared/errors.ts";
-import { generateReport } from "../_shared/prompts/report.ts";
+import { coverageOf, generateReport } from "../_shared/prompts/report.ts";
 import { STUDENTS } from "../_shared/prompts/student.ts";
 
 import { elapsedSec, type LessonRow, loadLesson, PLANNED_QUESTIONS, readJson, requireLessonId } from "./context.ts";
@@ -74,11 +74,10 @@ async function buildReport(admin: SupabaseClient, lesson: LessonRow & { ai_stude
         .order("seq"),
       admin
         .from("lesson_utterances")
-        .select("start_sec, text")
+        .select("start_sec, text, speaker")
         .eq("lesson_id", lesson.id)
-        .eq("speaker", "teacher")
         .order("id")
-        .limit(500),
+        .limit(1000),
       admin
         .from("material_concepts")
         .select("id, name, definition, page, source_text, elements")
@@ -94,7 +93,8 @@ async function buildReport(admin: SupabaseClient, lesson: LessonRow & { ai_stude
     ]);
 
     const qs = questions ?? [];
-    const talk = utterances ?? [];
+    const everything = utterances ?? [];
+    const talk = everything.filter((u) => u.speaker === "teacher");
 
     if (talk.length === 0) {
       // Ended without explaining anything: no AI call.
@@ -130,6 +130,7 @@ async function buildReport(admin: SupabaseClient, lesson: LessonRow & { ai_stude
         hintUsed: q.hint_used,
       })),
       explanation: talk.map((u) => ({ startSec: u.start_sec, text: u.text })),
+      dialogue: everything.map((u) => ({ speaker: u.speaker === "teacher" ? "teacher" as const : "student" as const, text: u.text })),
     });
 
     const bySeq = new Map(result.questions.map((q) => [q.seq, q]));
@@ -203,6 +204,7 @@ export async function handleReport(req: Request): Promise<Response> {
       })),
       weak_concepts: report.weak_concepts,
       concept_results: report.concept_results,
+      coverage: coverageOf(report.concept_results),
       summary: report.summary,
     },
   });

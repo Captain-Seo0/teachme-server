@@ -1,11 +1,13 @@
 // Measures judgeElements against human labels.
 //   OPENAI_API_KEY=... deno run --allow-env --allow-net --allow-read scripts/eval/run.ts [samples.json]
-import { type ConceptCard, judgeElements, understandingFrom, type Verdict, withFallbackElements } from "../../supabase/functions/_shared/prompts/report.ts";
+import { type ConceptCard, type DialogueLine, judgeElements, understandingFrom, type Verdict, withFallbackElements } from "../../supabase/functions/_shared/prompts/report.ts";
 
 interface Sample {
   id: string;
   concept_cards: ConceptCard[];
-  utterance: string;
+  /** Whole conversation in time order. Either this or `utterance` (a single teacher utterance). */
+  dialogue?: DialogueLine[];
+  utterance?: string;
   human_labels: { concept_id: string; element_id: string; verdict: Verdict }[];
   human_score?: number;
 }
@@ -43,10 +45,14 @@ async function main() {
     const scores: number[] = [];
     for (let i = 0; i < RUNS; i++) {
       try {
-        const { judgements, demoted } = await judgeElements(sample.concept_cards, sample.utterance);
+        const dialogue = sample.dialogue ?? [{ speaker: "teacher" as const, text: sample.utterance ?? "" }];
+        const { judgements, demoted } = await judgeElements(sample.concept_cards, dialogue);
         demotedTotal += demoted;
         runs.push(new Map(judgements.map((j) => [`${j.concept_id}\u0000${j.element_id}`, j.verdict])));
-        scores.push(understandingFrom(judgements.map((j) => j.verdict)) ?? 0);
+        // Same score as the report: only concepts the teacher touched count.
+        scores.push(
+          understandingFrom(cards.map((c) => judgements.filter((j) => j.concept_id === c.id).map((j) => j.verdict))) ?? 0,
+        );
       } catch (err) {
         failedCalls++;
         console.error(`${sample.id}: run ${i + 1} failed:`, err instanceof Error ? err.message : err);

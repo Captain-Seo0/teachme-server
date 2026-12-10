@@ -1,5 +1,6 @@
 // AI analysis report: concept gaps (REQ-42), question results (REQ-46), weak concepts (REQ-48).
 import { ai } from "../ai.ts";
+import { loose } from "./concepts.ts";
 import { type AiStudent, STUDENTS } from "./student.ts";
 
 export type ConceptStatus = "correct" | "vague" | "missing" | "misconception";
@@ -43,7 +44,15 @@ export interface ReportInput {
   concepts: ConceptCard[];
   material: { page: number; content: string }[];
   questions: { seq: number; text: string; askedAtSec: number; myAnswer: string | null; hintUsed: boolean }[];
+  /** The teacher's (user's) utterances only. */
   explanation: { startSec: number; text: string }[];
+  /** Everything said, in time order, both speakers. Student lines are context only. */
+  dialogue: DialogueLine[];
+}
+
+export interface DialogueLine {
+  speaker: "teacher" | "student";
+  text: string;
 }
 
 export interface ReportResult {
@@ -76,19 +85,26 @@ function squash(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+/** Only hesitation sounds ("어...", "음", "어어 음"): carries nothing to judge. */
+export function isFiller(text: string): boolean {
+  const core = loose(text);
+  return core === "" || /^(?:어|음|으|아|에|그|저|뭐|엄|흠)+$/.test(core);
+}
+
 type RawJudgement = { concept_id?: unknown; element_id?: unknown; verdict?: unknown; quote?: unknown };
 
 /**
  * Checks the model's verdicts against the cards and the teacher's words.
- * A correct/wrong verdict whose quote is not in the utterance (whitespace-normalized) becomes "absent".
+ * A correct/wrong verdict whose quote is not inside ONE teacher utterance (whitespace and punctuation ignored)
+ * becomes "absent": a quote glued together from several utterances does not count.
  * Elements the model left out are "absent" too. Returns one judgement per element, in card order.
  */
 export function validateJudgements(
   raw: RawJudgement[],
   cards: ConceptCard[],
-  utterance: string,
+  teacherUtterances: string[],
 ): { judgements: ElementJudgement[]; demoted: number } {
-  const spoken = squash(utterance);
+  const spoken = teacherUtterances.map(loose);
   const byKey = new Map<string, RawJudgement>();
   for (const r of raw) {
     const key = `${r?.concept_id}\u0000${r?.element_id}`;
@@ -102,7 +118,8 @@ export function validateJudgements(
       const r = byKey.get(`${card.id}\u0000${el.id}`);
       let verdict: Verdict = VERDICTS.includes(r?.verdict as Verdict) ? (r!.verdict as Verdict) : "absent";
       const quote = squash(String(r?.quote ?? ""));
-      if (verdict !== "absent" && (!quote || !spoken.includes(quote))) {
+      const key = loose(quote);
+      if (verdict !== "absent" && (!key || !spoken.some((u) => u.includes(key)))) {
         verdict = "absent";
         demoted++;
       }
@@ -114,7 +131,7 @@ export function validateJudgements(
       });
     }
   }
-  if (demoted > 0) console.log(`report: ${demoted} verdict(s) demoted to absent (quote not in the utterance)`);
+  if (demoted > 0) console.log(`report: ${demoted} verdict(s) demoted to absent (quote not inside one teacher utterance)`);
   return { judgements, demoted };
 }
 
@@ -127,34 +144,75 @@ export function conceptStatus(verdicts: Verdict[]): ConceptStatus {
   return "missing";
 }
 
-/** Correct elements ÷ all elements × 100. Same input → same number (REQ-44). */
-export function understandingFrom(verdicts: Verdict[]): number | null {
-  if (verdicts.length === 0) return null;
-  return Math.round((verdicts.filter((v) => v === "correct").length / verdicts.length) * 100);
+/** A concept is "covered" when the teacher said something about at least one of its elements. */
+export function isCovered(verdicts: Verdict[]): boolean {
+  return verdicts.some((v) => v !== "absent");
 }
 
 /**
- * One model call: every element of every card gets correct / wrong / absent.
+ * Score over the covered concepts only: their correct elements ÷ all their elements × 100.
+ * `concepts` is one verdict list per concept. null = no concepts at all; 0 = none covered.
+ */
+export function understandingFrom(concepts: Verdict[][]): number | null {
+  if (concepts.length === 0) return null;
+  const covered = concepts.filter(isCovered);
+  const total = covered.reduce((n, v) => n + v.length, 0);
+  if (total === 0) return 0;
+  const correct = covered.reduce((n, v) => n + v.filter((x) => x === "correct").length, 0);
+  return Math.round((correct / total) * 100);
+}
+
+/** { covered_concepts, total_concepts } from stored concept_results (older reports without elements count as not covered). */
+export function coverageOf(
+  conceptResults: { status?: unknown; elements?: unknown }[] | null | undefined,
+): { covered_concepts: number; total_concepts: number } {
+  const list = Array.isArray(conceptResults) ? conceptResults : [];
+  const covered = list.filter((c) =>
+    Array.isArray(c.elements) ? (c.elements as { verdict?: unknown }[]).some((e) => e?.verdict !== "absent") : c.status !== "missing"
+  );
+  return { covered_concepts: covered.length, total_concepts: list.length };
+}
+
+/**
+ * One model call: every element of every card gets correct / wrong / absent, judged on the whole conversation.
  * correct = same meaning as the textbook, wrong = opposite or contradicting, absent = not said.
  */
 export async function judgeElements(
   cards: ConceptCard[],
-  utterance: string,
+  dialogue: DialogueLine[],
 ): Promise<{ judgements: ElementJudgement[]; demoted: number }> {
   const withElements = withFallbackElements(cards);
-  const spoken = utterance.slice(0, MAX_UTTERANCE_CHARS);
   if (withElements.length === 0) return { judgements: [], demoted: 0 };
+
+  const lines = dialogue.filter((l) => !isFiller(l.text));
+  const teacher: string[] = [];
+  let used = 0;
+  const transcript = lines
+    .map((l) => {
+      if (l.speaker === "teacher") {
+        teacher.push(l.text);
+        return `[교사#${teacher.length}] ${l.text}`;
+      }
+      return `[학생] ${l.text}`;
+    })
+    .filter((line) => (used += line.length) <= MAX_UTTERANCE_CHARS)
+    .join("\n");
+  // Utterances cut off by the size cap are not quotable either.
+  const quotable = teacher.filter((_, i) => transcript.includes(`[교사#${i + 1}] `));
 
   const raw = await ai.chatJson<{ judgements?: RawJudgement[] }>(
     [
       {
         role: "system",
         content: `너는 교사(사용자)의 설명을 교재 기준으로 채점하는 채점관이다.
-개념 카드의 요소마다 교사가 한 말을 판정한다.
+[대화]는 교사와 AI 학생이 시간순으로 나눈 말이다. 개념 카드의 요소마다 교사가 한 말을 판정한다.
 - correct: 교사가 이 요소를 교재와 같은 뜻으로 말했다. 표현이 달라도 뜻이 같으면 correct.
 - wrong: 교사가 이 요소에 대해 교재와 반대이거나 모순되는 말을 했다.
 - absent: 교사가 이 요소를 말하지 않았다. 확실하지 않으면 absent.
-- quote: correct/wrong 의 근거가 되는, 교사가 실제로 한 말을 [교사 발화]에서 한 글자도 바꾸지 말고 그대로 복사한다. 요약·고쳐쓰기·생략 표시(...) 금지. absent 이면 "".
+- [학생] 발화는 맥락을 이해하기 위한 것이다. 학생이 한 말을 교사가 한 말로 치지 않는다. 학생 질문에 교사가 "응", "맞아"로 답한 것은 그 내용을 교사가 말한 것으로 보지 않는다.
+- 같은 요소를 여러 번 말했으면 마지막 설명을 기준으로 판정한다. 먼저 틀리게 말했어도 이후에 바로잡았다면 wrong 이 아니다. quote 도 마지막(최종) 설명에서 가져온다.
+- 음성 인식 오류 보정: 교사가 이후에 같은 요소를 고쳐 말한 경우, 또는 발음이 비슷하고 문맥상 음성 인식 오류임이 분명한 경우에만 보정해서 판정한다. 그 밖에는 들린 그대로 판정한다.
+- quote: 근거가 되는 교사의 말을 [교사#N] 발화 하나 안에서 한 글자도 바꾸지 말고 그대로 복사한다. 여러 발화를 이어 붙이거나 요약·고쳐쓰기·생략 표시(...)를 하지 않는다. absent 이면 "".
 - 교재에 없는 내용으로 판단하지 않는다. 모든 요소에 대해 빠짐없이 하나씩 답한다.
 JSON 으로만 답: {"judgements":[{"concept_id":"","element_id":"","verdict":"correct","quote":""}]}`,
       },
@@ -164,29 +222,28 @@ JSON 으로만 답: {"judgements":[{"concept_id":"","element_id":"","verdict":"c
 ${
           withElements
             .map((c) =>
-              `개념 ${c.id} (${c.name})
-${c.elements.map((e) => `  - 요소 ${e.id}: ${e.text}${e.source_text ? ` / 교재: ${e.source_text}` : ""}`).join("\n")}`
+              `개념 ${c.id} (${c.name})\n${c.elements.map((e) => `  - 요소 ${e.id}: ${e.text}${e.source_text ? ` / 교재: ${e.source_text}` : ""}`).join("\n")}`
             )
             .join("\n")
         }
 
-[교사 발화]
-${spoken}`,
+[대화]
+${transcript}`,
       },
     ],
     { temperature: 0, maxTokens: 4000, timeoutMs: 90_000 },
   );
 
-  return validateJudgements(Array.isArray(raw.judgements) ? raw.judgements : [], withElements, spoken);
+  return validateJudgements(Array.isArray(raw.judgements) ? raw.judgements : [], withElements, quotable);
 }
 
-/** Turns element judgements into concept_results (status by rule) and the overall understanding. */
+/** Turns element judgements into concept_results (status by rule, every concept included) and the score. */
 export function buildConceptResults(
   cards: ConceptCard[],
   judgements: ElementJudgement[],
 ): { conceptResults: ConceptResult[]; understanding: number | null } {
   const byKey = new Map(judgements.map((j) => [`${j.concept_id}\u0000${j.element_id}`, j]));
-  const all: Verdict[] = [];
+  const perConcept: Verdict[][] = [];
 
   const conceptResults = withFallbackElements(cards).slice(0, 20).map((card) => {
     const elements = card.elements.map((el) => {
@@ -194,7 +251,7 @@ export function buildConceptResults(
       return { id: el.id, text: el.text, verdict: j?.verdict ?? "absent" as Verdict, quote: j?.quote ?? "" };
     });
     const verdicts = elements.map((e) => e.verdict);
-    all.push(...verdicts);
+    perConcept.push(verdicts);
     const status = conceptStatus(verdicts);
 
     const listed = (v: Verdict) => card.elements.filter((_, i) => verdicts[i] === v).map((e) => e.text).join(" / ");
@@ -216,7 +273,7 @@ export function buildConceptResults(
     };
   });
 
-  return { conceptResults, understanding: understandingFrom(all) };
+  return { conceptResults, understanding: understandingFrom(perConcept) };
 }
 
 type Raw = {
@@ -227,12 +284,14 @@ type Raw = {
   summary?: string;
 };
 
+export const NOTHING_COVERED_SUMMARY = "교재와 맞닿은 설명이 없어요.";
+
+const isCoveredResult = (c: ConceptResult) => isCovered(c.elements.map((e) => e.verdict));
+
 export async function generateReport(input: ReportInput): Promise<ReportResult> {
   const s = STUDENTS[input.student];
-  const utterance = input.explanation.map((u) => u.text).join("\n");
-  const { judgements } = await judgeElements(input.concepts, utterance);
+  const { judgements } = await judgeElements(input.concepts, input.dialogue);
   const { conceptResults, understanding } = buildConceptResults(input.concepts, judgements);
-  const notCorrect = conceptResults.filter((c) => c.status !== "correct");
 
   const raw = await ai.chatJson<Raw>(
     [
@@ -243,7 +302,7 @@ export async function generateReport(input: ReportInput): Promise<ReportResult> 
 - 반드시 교재 내용을 기준으로 판단한다. 교재에 없는 내용으로 감점하지 않는다. 교재가 없으면 일반적인 교과 내용을 기준으로 한다.
 - 개념별 판정(status)은 이미 정해져 있다. 바꾸지 않는다.
 - questions: 각 질문(seq)마다 사용자의 답이 질문을 해결했으면 solved, 못 했거나 틀렸으면 blocked. my_answer 는 사용자 답 요약 1~2문장.
-- weak_concepts: [개념별 판정]에서 correct 가 아닌 개념 중 중요한 것 최대 2개. 판정 목록이 없으면 수업에서 다룬 개념 중 부족한 것. feedback 은 무엇을 어떻게 잘못 설명했는지(또는 빠뜨렸는지)와 다시 정리할 인과관계를 구체적으로 2~3문장, 개념명은 ‘작은따옴표’로, "~해 보세요!"로 끝낸다.
+- weak_concepts: [개념별 판정]에서 "다룸"으로 표시된 개념 중 correct 가 아닌 것만, 중요한 것 최대 2개. "안 말함" 개념은 약점으로 올리지 않는다. 판정 목록이 없으면 수업에서 다룬 개념 중 부족한 것. feedback 은 무엇을 어떻게 잘못 설명했는지(또는 빠뜨렸는지)와 다시 정리할 인과관계를 구체적으로 2~3문장, 개념명은 ‘작은따옴표’로, "~해 보세요!"로 끝낸다.
   예: "‘삼투압과 혈장 농도 조절’ 과정에서 호르몬의 작용 순서를 반대로 설명했어요. ADH(항이뇨 호르몬)가 분비될 때 콩팥에서 수분 재흡수가 어떻게 변하는지 인과관계를 다시 정리해 보세요!"
 - evidence_page, evidence_quote: 교재 근거 쪽과 짧은 인용 (없으면 null).
 - unit_title: 교재로 추정한 단원명 (예: "III. 항상성과 몸의 조절"), 모르면 null.
@@ -259,7 +318,7 @@ JSON 으로만 답:
 ${
           conceptResults
             .map((c) =>
-              `- ${c.concept}: ${c.status}${c.elements.filter((e) => e.verdict !== "correct").map((e) => `\n    · ${e.verdict === "wrong" ? "틀림" : "빠짐"}: ${e.text}`).join("")}`
+              `- ${c.concept}: ${c.status} (${isCoveredResult(c) ? "다룸" : "안 말함"})${c.elements.filter((e) => e.verdict !== "correct").map((e) => `\n    · ${e.verdict === "wrong" ? "틀림" : "빠짐"}: ${e.text}`).join("")}`
             )
             .join("\n") || "(없음)"
         }
@@ -308,8 +367,8 @@ export function normalizeReport(
     };
   });
 
-  // With concept results, weak concepts must be ones the code marked as not correct.
-  const allowed = new Set(conceptResults.filter((c) => c.status !== "correct").map((c) => c.concept));
+  // With concept results, weak concepts must be covered concepts the code marked as not correct.
+  const allowed = new Set(conceptResults.filter((c) => c.status !== "correct" && isCoveredResult(c)).map((c) => c.concept));
   const weakConcepts = (raw.weak_concepts ?? [])
     .filter((w) => w?.concept && w?.feedback)
     .filter((w) => conceptResults.length === 0 || allowed.has(String(w.concept).slice(0, 100)))
@@ -321,15 +380,18 @@ export function normalizeReport(
       evidence: evidence(w.evidence_page, w.evidence_quote),
     }));
 
+  // No concept cards at all (older lessons): the model's estimate is the only number there is.
+  // This is NOT the covered-concept score; it is the old fallback, kept so such lessons still get a report.
   const fallback = Math.round(Number(raw.understanding));
   const understanding = understandingScore ?? (Number.isFinite(fallback) ? Math.min(100, Math.max(0, fallback)) : 0);
 
+  const nothingCovered = conceptResults.length > 0 && !conceptResults.some(isCoveredResult);
   return {
     unitTitle: raw.unit_title ? String(raw.unit_title).trim().slice(0, 100) || null : null,
     understanding,
     conceptResults,
     questions,
     weakConcepts,
-    summary: raw.summary ? String(raw.summary).slice(0, 500) : null,
+    summary: nothingCovered ? NOTHING_COVERED_SUMMARY : raw.summary ? String(raw.summary).slice(0, 500) : null,
   };
 }
