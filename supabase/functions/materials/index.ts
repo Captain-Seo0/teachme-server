@@ -130,7 +130,9 @@ async function processLesson(
   try {
     await rebuildConcepts(admin, lessonId, userId, subjectName, all);
   } catch (err) {
-    console.error(`materials: concepts for lesson ${lessonId} failed`, err);
+    const message = err instanceof Error ? err.message : JSON.stringify(err);
+    const stack = err instanceof Error ? (err.stack ?? "").split("\n").slice(0, 4).join("\n") : "";
+    console.error(`materials: concepts for lesson ${lessonId} failed: ${message}\n${stack}`);
   }
 }
 
@@ -194,6 +196,7 @@ async function rebuildConcepts(
     pages: chunks.map((c) => ({ page: c.page, text: c.content })),
   });
 
+  if (concepts.length === 0) console.warn(`materials: lesson ${lessonId} ended with 0 concepts`);
   await admin.from("material_concepts").delete().eq("lesson_id", lessonId);
   if (concepts.length === 0) return;
   const { error: insertError } = await admin.from("material_concepts").insert(

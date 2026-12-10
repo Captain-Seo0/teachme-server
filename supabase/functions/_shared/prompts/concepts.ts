@@ -21,7 +21,7 @@ export interface ExtractedConcept {
 
 const MAX_CONCEPTS = 12;
 const MAX_INPUT_CHARS = 24_000;
-const MIN_ELEMENTS = 2;
+const MIN_ELEMENTS = 2; // asked of the model; fewer is tolerated
 const MAX_ELEMENTS = 4;
 const MAX_MISCONCEPTIONS = 2;
 const ELEMENT_IDS = ["A", "B", "C", "D"];
@@ -77,7 +77,11 @@ ${material}`,
     { temperature: 0, maxTokens: 6000, timeoutMs: 90_000 },
   );
 
-  return normalizeConcepts(result.concepts ?? [], material);
+  const stats: ConceptStats = { received: 0, kept: 0, droppedElements: 0, withoutElements: 0 };
+  const concepts = normalizeConcepts(result.concepts ?? [], material, stats);
+  console.log(`concepts: ${JSON.stringify(stats)}`);
+  if (concepts.length === 0) console.warn("concepts: WARNING 0 concepts extracted; the report will have no concept cards");
+  return concepts;
 }
 
 function squash(text: string): string {
@@ -88,14 +92,31 @@ function toPage(value: unknown): number | null {
   return Number.isInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
 }
 
+/** Whitespace, markdown marks, quotes and punctuation removed, so formatting never decides a match. */
+function loose(text: string): string {
+  return text.replace(/[\s\p{P}\p{S}]/gu, "");
+}
+
+export interface ConceptStats {
+  /** Concepts the model returned. */
+  received: number;
+  kept: number;
+  /** Elements dropped because they were empty or their source_text is not in the material. */
+  droppedElements: number;
+  /** Kept concepts with no valid element (the report judges their definition as one element). */
+  withoutElements: number;
+}
+
 /**
- * Validates the model output. An element whose source_text is not really in the material is dropped,
- * and a concept left with fewer than 2 elements is dropped. Exported for tests.
+ * Validates the model output. An element whose source_text is not in the material is dropped,
+ * but the concept stays (even with no element left) as long as it has a name and a definition.
+ * Concepts with elements come first. `stats` is filled in when given. Exported for tests.
  */
-export function normalizeConcepts(raw: RawConcept[], material: string): ExtractedConcept[] {
-  const haystack = squash(material);
+export function normalizeConcepts(raw: RawConcept[], material: string, stats?: ConceptStats): ExtractedConcept[] {
+  const haystack = loose(material);
   const seen = new Set<string>();
-  const out: ExtractedConcept[] = [];
+  const found: ExtractedConcept[] = [];
+  let droppedElements = 0;
 
   for (const c of raw) {
     const name = String(c?.name ?? "").trim().slice(0, 100);
@@ -106,14 +127,17 @@ export function normalizeConcepts(raw: RawConcept[], material: string): Extracte
     for (const e of c.elements ?? []) {
       const text = String(e?.text ?? "").trim();
       const quote = squash(String(e?.source_text ?? ""));
-      if (!text || !quote || !haystack.includes(quote)) continue;
+      const key = loose(quote);
+      if (!text || !key || !haystack.includes(key)) {
+        droppedElements++;
+        continue;
+      }
       if (elements.length >= MAX_ELEMENTS) break;
       elements.push({ id: ELEMENT_IDS[elements.length], text, source_text: quote.slice(0, 300), page: toPage(e.page) });
     }
-    if (elements.length < MIN_ELEMENTS) continue;
 
     seen.add(name);
-    out.push({
+    found.push({
       name,
       definition,
       source_text: c.source_text ? String(c.source_text).trim().slice(0, 300) : null,
@@ -124,7 +148,16 @@ export function normalizeConcepts(raw: RawConcept[], material: string): Extracte
         .filter((m) => m.text)
         .slice(0, MAX_MISCONCEPTIONS),
     });
-    if (out.length >= MAX_CONCEPTS) break;
+  }
+
+  // Stable: concepts with elements first, otherwise the model's order.
+  const out = [...found.filter((c) => c.elements.length > 0), ...found.filter((c) => c.elements.length === 0)]
+    .slice(0, MAX_CONCEPTS);
+  if (stats) {
+    stats.received = raw.length;
+    stats.kept = out.length;
+    stats.droppedElements = droppedElements;
+    stats.withoutElements = out.filter((c) => c.elements.length === 0).length;
   }
   return out;
 }
