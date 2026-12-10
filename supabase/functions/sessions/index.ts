@@ -14,7 +14,7 @@
 import { AppError, jsonResponse, withErrorHandling } from "../_shared/errors.ts";
 import { FALLBACK_HINT, generateHint } from "../_shared/prompts/hint.ts";
 
-import { loadLesson, PLANNED_QUESTIONS, readJson, requireLessonId, searchEvidence } from "./context.ts";
+import { lessonState, loadLesson, PLANNED_QUESTIONS, readJson, requireLessonId, searchEvidence } from "./context.ts";
 import { handleNudge } from "./nudge.ts";
 import { handleEnd, handleReport } from "./report.ts";
 import { handleTurn } from "./turn.ts";
@@ -34,17 +34,15 @@ async function handleStart(req: Request): Promise<Response> {
     if (error) throw error;
   }
 
-  const { count } = await admin
-    .from("lesson_questions")
-    .select("id", { count: "exact", head: true })
-    .eq("lesson_id", lesson.id);
+  const state = await lessonState(admin, lesson.id);
 
   return jsonResponse({
     lesson_id: lesson.id,
     status: "live",
     started_at: startedAt,
     planned_questions: PLANNED_QUESTIONS,
-    asked_questions: count ?? 0,
+    asked_questions: state.asked,
+    state,
   });
 }
 

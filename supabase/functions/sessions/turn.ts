@@ -2,9 +2,17 @@
 
 import { ai } from "../_shared/ai.ts";
 import { AppError, jsonResponse } from "../_shared/errors.ts";
-import { generateStudentTurn } from "../_shared/prompts/student.ts";
+import { generateStudentNudge, generateStudentTurn } from "../_shared/prompts/student.ts";
 
-import { conceptNames, loadLesson, PLANNED_QUESTIONS, requireLessonId, searchEvidence } from "./context.ts";
+import {
+  conceptNames,
+  insertQuestion,
+  lessonState,
+  loadLesson,
+  PLANNED_QUESTIONS,
+  requireLessonId,
+  searchEvidence,
+} from "./context.ts";
 import { buildSttPrompt, cleanTranscript, shouldSkipAudio } from "./speech.ts";
 
 const AUDIO_BUCKET = "lesson-audio";
@@ -165,10 +173,14 @@ export async function handleTurn(req: Request): Promise<Response> {
     await admin.from("lesson_questions").update({ my_answer: answer }).eq("id", pending.id);
   }
 
-  if (text.length < MIN_TURN_CHARS) return jsonResponse({ transcript: text, event: { type: "listening" } });
+  /** Every answered turn carries the lesson state; the app renders only that. */
+  const respond = async (event: Record<string, unknown>) =>
+    jsonResponse({ transcript: text, event, state: await lessonState(admin, lesson.id) });
+
+  if (text.length < MIN_TURN_CHARS) return respond({ type: "listening" });
 
   // ---- context for the AI student ----
-  const [evidence, history, concepts, asked] = await Promise.all([
+  const [evidence, history, concepts, askedQuestions] = await Promise.all([
     searchEvidence(admin, lesson.id, text),
     admin
       .from("lesson_utterances")
@@ -180,10 +192,12 @@ export async function handleTurn(req: Request): Promise<Response> {
     conceptNames(admin, lesson.id),
     admin
       .from("lesson_questions")
-      .select("id", { count: "exact", head: true })
+      .select("text")
       .eq("lesson_id", lesson.id)
-      .then(({ count }) => count ?? 0),
+      .order("seq")
+      .then(({ data }) => ((data ?? []) as { text: string }[]).map((q) => q.text)),
   ]);
+  const asked = askedQuestions.length;
 
   // Teacher chunks since the student last spoke (history is oldest → newest and includes this one).
   let turnsSinceStudent = 0;
@@ -199,73 +213,48 @@ export async function handleTurn(req: Request): Promise<Response> {
     askedCount: asked,
     plannedCount: PLANNED_QUESTIONS,
     turnsSinceStudent,
+    askedQuestions,
   });
 
   if (turn.action === "understood") {
-    if (pending) await admin.from("lesson_questions").update({ result: "solved" }).eq("id", pending.id);
-    await admin.from("lesson_utterances").insert({
-      lesson_id: lesson.id,
-      user_id: lesson.user_id,
-      speaker: "student",
-      text: turn.line,
-      start_sec: input.endSec,
-    });
-    return jsonResponse({ transcript: text, event: { type: "understood", text: turn.line } });
+    // The next question comes with the reaction (same LLM call), so the app shows it 2.5 s later
+    // instead of waiting for a silence timer. Only if the model left it out, ask for one here.
+    let next = turn.next;
+    if (!next && asked < PLANNED_QUESTIONS) {
+      try {
+        next = await generateStudentNudge({
+          student: lesson.ai_student,
+          subjectName: lesson.subject_name,
+          reason: "silence",
+          concepts,
+          evidence,
+          history,
+          pendingQuestion: null,
+          askedQuestions,
+        });
+      } catch (err) {
+        console.warn("sessions: next question failed", err);
+      }
+    }
+    await Promise.all([
+      pending ? admin.from("lesson_questions").update({ result: "solved" }).eq("id", pending.id) : null,
+      admin.from("lesson_utterances").insert({
+        lesson_id: lesson.id,
+        user_id: lesson.user_id,
+        speaker: "student",
+        text: turn.line,
+        start_sec: input.endSec,
+      }),
+    ]);
+    // Saved now, shown by the app right after the reaction (UNDERSTOOD_SHOW_MS ≈ 3 s).
+    const nextQuestion = next ? await insertQuestion(admin, lesson, next, input.endSec + 3) : null;
+    return respond({ type: "understood", text: turn.line, next_question: nextQuestion });
   }
 
   if (turn.action === "question") {
-    let seq = asked + 1;
-    let inserted = await admin
-      .from("lesson_questions")
-      .insert({
-        lesson_id: lesson.id,
-        user_id: lesson.user_id,
-        seq,
-        text: turn.line,
-        concept: turn.concept,
-        asked_at_sec: input.endSec,
-      })
-      .select("id, seq, text, asked_at_sec")
-      .single();
-    if (inserted.error?.code === "23505") {
-      // Two turns raced for the same seq: take the next free one.
-      const { data: last } = await admin
-        .from("lesson_questions")
-        .select("seq")
-        .eq("lesson_id", lesson.id)
-        .order("seq", { ascending: false })
-        .limit(1)
-        .single();
-      seq = (last?.seq ?? asked) + 1;
-      if (seq > PLANNED_QUESTIONS) return jsonResponse({ transcript: text, event: { type: "listening" } });
-      inserted = await admin
-        .from("lesson_questions")
-        .insert({
-          lesson_id: lesson.id,
-          user_id: lesson.user_id,
-          seq,
-          text: turn.line,
-          concept: turn.concept,
-          asked_at_sec: input.endSec,
-        })
-        .select("id, seq, text, asked_at_sec")
-        .single();
-    }
-    if (inserted.error) throw inserted.error;
-    const q = inserted.data;
-    await admin.from("lesson_utterances").insert({
-      lesson_id: lesson.id,
-      user_id: lesson.user_id,
-      speaker: "student",
-      text: q.text,
-      start_sec: input.endSec,
-      question_id: q.id,
-    });
-    return jsonResponse({
-      transcript: text,
-      event: { type: "question", question: { id: q.id, seq: q.seq, text: q.text, asked_at_sec: q.asked_at_sec } },
-    });
+    const q = await insertQuestion(admin, lesson, turn, input.endSec);
+    return respond(q ? { type: "question", question: q } : { type: "listening" });
   }
 
-  return jsonResponse({ transcript: text, event: { type: "listening" } });
+  return respond({ type: "listening" });
 }

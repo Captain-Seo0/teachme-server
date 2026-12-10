@@ -44,6 +44,8 @@ export interface StudentTurnInput {
   plannedCount: number;
   /** Teacher chunks in a row without a student reaction (including this one). */
   turnsSinceStudent?: number;
+  /** Questions already asked, so the next one is not a repeat. */
+  askedQuestions?: string[];
 }
 
 /** After this many explanation chunks without a reaction, the student must react. */
@@ -53,6 +55,11 @@ export interface StudentTurn {
   action: "question" | "understood" | "listening";
   line: string;
   concept: string | null;
+  /**
+   * With `understood`: the next question, made in the same call so the app can show it right
+   * after the reaction (no extra round trip). Null when no question is left or the model gave none.
+   */
+  next: { line: string; concept: string | null } | null;
 }
 
 export async function generateStudentTurn(input: StudentTurnInput): Promise<StudentTurn> {
@@ -63,7 +70,9 @@ export async function generateStudentTurn(input: StudentTurnInput): Promise<Stud
     ? input.evidence.map((e) => `[p.${e.page}] ${e.content}`).join("\n")
     : "(등록된 교재 근거 없음)";
 
-  const result = await ai.chatJson<{ action?: string; line?: string; concept?: string }>(
+  const result = await ai.chatJson<
+    { action?: string; line?: string; concept?: string; next_question?: string; next_concept?: string }
+  >(
     [
       {
         role: "system",
@@ -74,14 +83,20 @@ ${ROLE_RULES}
 
 방금 선생님 설명을 보고 하나를 고른다:
 - "listening": 설명이 아직 이어지는 중이거나 물어볼 게 없다. line 은 빈 문자열.
-- "understood": 대기 중인 내 질문이 방금 설명으로 충분히 풀렸다. line 에 짧은 리액션 (예: "아하! 그래서 그렇구나").
+- "understood": 대기 중인 내 질문이 방금 설명으로 충분히 풀렸다. line 에 짧은 리액션 (예: "아하! 그래서 그렇구나").${
+          canAsk
+            ? `\n  understood 일 때는 리액션 바로 뒤에 이어서 할 다음 질문도 next_question 에 쓴다. 아직 다루지 않은 개념 하나를 [교재 근거] 안에서 고르고, next_concept 에 그 개념명을 쓴다.`
+            : ""
+        }
 - "question": 설명에 빈틈, 모호함, 오개념, 인과관계 누락이 있다. line 에 질문.${canAsk ? "" : " (질문 수를 다 써서 지금은 question 금지)"}
 이미 한 질문은 반복하지 않는다.${
           mustReact
             ? `\n지금은 선생님이 한참 설명만 했다. 이번에는 listening 을 고르지 말고 ${input.pendingQuestion ? "understood 또는 " : ""}${canAsk ? "question" : "understood"} 중 하나를 고른다.`
             : ""
         }
-JSON 으로만 답: {"action":"question|understood|listening","line":"","concept":"질문이 겨냥한 개념명 또는 빈 문자열"}`,
+JSON 으로만 답: {"action":"question|understood|listening","line":"","concept":"질문이 겨냥한 개념명 또는 빈 문자열"${
+          canAsk ? ',"next_question":"understood 일 때만, 아니면 빈 문자열","next_concept":""' : ""
+        }}`,
       },
       {
         role: "user",
@@ -94,13 +109,16 @@ ${evidence}
 ${input.history.map((h) => `${h.speaker === "teacher" ? "선생님" : s.name}: ${h.text}`).join("\n")}
 
 대기 중인 내 질문: ${input.pendingQuestion ?? "없음"}
+이미 한 질문:
+${input.askedQuestions?.map((q) => `- ${q}`).join("\n") || "(없음)"}
 질문 수: ${input.askedCount}/${input.plannedCount}`,
       },
     ],
-    { temperature: 0.8, maxTokens: 250, timeoutMs: 12_000 },
+    { temperature: 0.8, maxTokens: 400, timeoutMs: 12_000 },
   );
 
   const line = String(result.line ?? "").trim().slice(0, 300);
+  const nextLine = String(result.next_question ?? "").trim().slice(0, 300);
   let action: StudentTurn["action"] = result.action === "question" || result.action === "understood"
     ? result.action
     : "listening";
@@ -109,6 +127,9 @@ ${input.history.map((h) => `${h.speaker === "teacher" ? "선생님" : s.name}: $
     action,
     line: action === "understood" && !line ? "아하! 이해했어요" : line,
     concept: result.concept ? String(result.concept).trim().slice(0, 100) || null : null,
+    next: action === "understood" && canAsk && nextLine
+      ? { line: nextLine, concept: result.next_concept ? String(result.next_concept).trim().slice(0, 100) || null : null }
+      : null,
   };
 }
 

@@ -7,7 +7,18 @@
 import { AppError, jsonResponse } from "../_shared/errors.ts";
 import { generateStudentNudge, type NudgeReason } from "../_shared/prompts/student.ts";
 
-import { conceptNames, elapsedSec, loadLesson, PLANNED_QUESTIONS, readJson, requireLessonId, searchEvidence } from "./context.ts";
+import {
+  conceptNames,
+  elapsedSec,
+  insertQuestion,
+  lessonState,
+  loadLesson,
+  PLANNED_QUESTIONS,
+  readJson,
+  requireLessonId,
+  searchEvidence,
+  stateOf,
+} from "./context.ts";
 
 const HISTORY_SIZE = 12;
 
@@ -26,8 +37,9 @@ export async function handleNudge(req: Request): Promise<Response> {
   const pending = [...questions].reverse().find((q) => q.result === "pending") ?? null;
 
   // Opening only once; later calls (e.g. re-entering the screen) do nothing.
-  if (reason === "opening" && questions.length > 0) return jsonResponse({ event: { type: "listening" } });
-  if (!pending && questions.length >= PLANNED_QUESTIONS) return jsonResponse({ event: { type: "listening" } });
+  if ((reason === "opening" && questions.length > 0) || (!pending && questions.length >= PLANNED_QUESTIONS)) {
+    return jsonResponse({ event: { type: "listening" }, state: stateOf(questions) });
+  }
 
   const [history, concepts] = await Promise.all([
     admin
@@ -70,32 +82,13 @@ export async function handleNudge(req: Request): Promise<Response> {
     });
     return jsonResponse({
       event: { type: "question", question: { id: pending.id, seq: pending.seq, text: nudge.line, asked_at_sec: now } },
+      state: stateOf(questions),
     });
   }
 
-  const seq = (questions.at(-1)?.seq ?? 0) + 1;
-  const { data: q, error } = await admin
-    .from("lesson_questions")
-    .insert({
-      lesson_id: lesson.id,
-      user_id: lesson.user_id,
-      seq,
-      text: nudge.line,
-      concept: nudge.concept,
-      asked_at_sec: now,
-    })
-    .select("id, seq, text, asked_at_sec")
-    .single();
-  if (error?.code === "23505") return jsonResponse({ event: { type: "listening" } }); // a turn asked at the same moment
-  if (error) throw error;
-
-  await admin.from("lesson_utterances").insert({
-    lesson_id: lesson.id,
-    user_id: lesson.user_id,
-    speaker: "student",
-    text: q.text,
-    start_sec: now,
-    question_id: q.id,
+  const q = await insertQuestion(admin, lesson, nudge, now);
+  return jsonResponse({
+    event: q ? { type: "question", question: q } : { type: "listening" },
+    state: await lessonState(admin, lesson.id),
   });
-  return jsonResponse({ event: { type: "question", question: q } });
 }
