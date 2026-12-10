@@ -338,6 +338,27 @@ Deno.test("report list keeps blocked concepts that count in the score", () => {
   assertEquals(coveredOnly(list).map((c) => c.concept), ["A"]);
 });
 
+Deno.test("judge prompt: quotes stay verbatim and meaning-flipping corrections are forbidden", async () => {
+  let system = "";
+  ai.chatJson = <T>(messages: { content: unknown }[]) => {
+    system = String(messages[0].content);
+    return Promise.resolve({ judgements: [] } as T);
+  };
+  await judgeElements(cards, [{ speaker: "teacher", text: "틀리는 선형 자료구조야" }]);
+  assertEquals(system.includes("선형↔비선형"), true);
+  assertEquals(system.includes("보정하지 않은 원래 글자 그대로"), true);
+});
+
+Deno.test("a verdict quoting a corrected sentence is still dropped (no fuzzy pass for 선형→비선형)", () => {
+  const r = validateJudgements(
+    [{ concept_id: "c1", element_id: "A", verdict: "correct", quote: "트리는 비선형 자료구조야" }],
+    cards,
+    ["틀리는 선형 자료구조야"],
+  );
+  assertEquals(r.judgements[0].verdict, "absent");
+  assertEquals(r.demoted, 1);
+});
+
 Deno.test("student turn: understood carries the next question only while questions are left", async () => {
   stubChat({ action: "understood", line: "아하!", next_question: " 그럼 음성 피드백은요? ", next_concept: "음성 피드백" });
   assertEquals((await generateStudentTurn(base)).next, { line: "그럼 음성 피드백은요?", concept: "음성 피드백" });
@@ -346,4 +367,15 @@ Deno.test("student turn: understood carries the next question only while questio
   assertEquals((await generateStudentTurn(base)).next, null);
   stubChat({ action: "understood", line: "아하!" });
   assertEquals((await generateStudentTurn(base)).next, null);
+});
+
+Deno.test("student turn: with a waiting question, question is a follow-up, never a new topic", async () => {
+  let system = "";
+  ai.chatJson = <T>(messages: { content: unknown }[]) => {
+    system = String(messages[0].content);
+    return Promise.resolve({ action: "question", line: "그럼 꽉 차면요?" } as T);
+  };
+  const r = await generateStudentTurn({ ...base, pendingQuestion: "원형 큐는 왜 써요?", askedCount: 12 });
+  assertEquals(r.action, "question"); // follow-up is allowed even with no questions left
+  assertEquals(system.includes("다른 주제로 새 질문을 하지 않는다"), true);
 });

@@ -314,6 +314,8 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 
 - 음성은 `lesson-audio/{user_id}/{lesson_id}/{start_sec}.{ext}`에 저장되고 `lesson_utterances.audio_path`에 남는다(숏폼용).
 - 이 설명은 가장 최근 `pending` 질문의 답으로 `my_answer`에 이어 붙는다.
+- 질문은 한 번에 하나만 열려 있다. 답을 기다리는 질문이 있으면 `question`은 새 질문이 아니라 그 질문 안에서 되묻는 말이다(같은 `id`/`seq`, 질문 수 안 늘어남). 앱은 같은 `id`면 인트로 없이 문장만 바꾼다.
+- 되묻기는 질문 하나에 최대 2번(`MAX_FOLLOW_UPS`, 음성·침묵 합산)이다. 다 쓰고도 설명이 부족하면 그 질문은 `blocked`(막힌 질문)가 되고 학생은 다음 질문으로 넘어간다(`question` 이벤트, 새 `id`). 상한이 없으면 맞을 때까지 되물어서 막힌 질문이 생길 수 없다.
 - 12자 미만 설명은 기록만 하고 `listening`.
 - AI 학생은 정답을 먼저 말하지 않는다(REQ-31). 질문은 교재 근거(`match_material_chunks` 상위 4개) 범위에서만 만든다.
 
@@ -340,7 +342,7 @@ AI 학생이 먼저 말을 건다. 앱이 호출 시점을 정한다(카운트�
 | `reason` | 동작 |
 | --- | --- |
 | `opening` | 아직 질문이 하나도 없을 때만, 교재의 기본 개념으로 첫 질문을 만든다. 이미 질문이 있으면 `listening` |
-| `silence` | 답 안 한 질문이 있으면 그 질문을 더 쉽게 다시 묻는다(같은 질문 행, 개수 안 늘어남). 없으면 새 질문 |
+| `silence` | 답 안 한 질문이 있으면 그 질문을 더 쉽게 다시 묻는다(같은 질문 행, 개수 안 늘어남). 되묻기를 이미 2번 했으면 그 질문을 `blocked`로 두고 다음 질문으로 넘어간다. 없으면 새 질문 |
 
 응답 `200`: `/sessions/turn`과 같은 `event` (`question` 또는 `listening`)와 `state`. 질문이 12개면 `listening`.
 
@@ -408,6 +410,7 @@ AI 학생이 먼저 말을 건다. 앱이 호출 시점을 정한다(카운트�
 - `understanding`: **교사가 다룬 개념**만 기준으로 계산한다. 다룬 개념 = 요소 중 `absent`가 아닌 판정이 하나라도 있는 개념. 점수 = `correct` 요소 수 ÷ 센 요소 수 × 100(반올림). 센 요소: AI 학생이 질문한 개념은 요소 전부, 질문하지 않은 개념은 사용자가 말한 요소(`correct`/`wrong`)만. 질문이 막혔거나(`blocked`) 끝까지 답이 없던(`pending`) 개념은 설명을 안 했어도 요소 전부를 센다("N개 막혔어요"인데 100%가 나오지 않게). 예: 질문받은 '큐'(요소 2개 중 1개 맞음) + 스스로 꺼낸 '스택'(3개 중 1개만 말했고 맞음) → 2÷3 = 67. 다룬 개념이 0개면 0점이고 `summary`는 "교재와 맞닿은 설명이 없어요.". 같은 수업은 다시 열어도 같은 값(REQ-44). (개념 카드가 아예 없는 수업만 예전처럼 모델 추정치를 쓴다. 이 경우는 위 기준이 아니다.)
 - `coverage`: `{ covered_concepts, total_concepts }`. `concept_results`에서 계산하며 "N개 개념 중 M개를 설명했어요" 표시에 쓴다. 저장 컬럼은 없다.
 - `concept_results[].elements`: 요소별 판정 `{id, text, verdict, quote, scored}`. `scored`는 이해도 점수에 들어갔는지. `verdict`는 `correct`(교재와 같은 뜻) / `wrong`(교재와 반대·모순) / `absent`(말하지 않음). `quote`는 사용자가 실제로 한 말이며, 발화에 없는 인용이면 서버가 `absent`로 강등한다. 기존 필드만 써도 그대로 동작한다.
+- 판정의 `quote`는 발화 하나 안에 글자 그대로 있어야 한다(STT 오류도 고치지 않고 그대로). 아니면 `absent`로 강등되고 함수 로그에 `report: N verdict(s) demoted ... [개념id/요소id:판정]`이 남는다. 채점 모델은 "선형↔비선형"처럼 뜻이 뒤집히는 보정을 하지 않는다.
 - `concept_results[].status`는 모델이 아니라 서버 규칙으로 정한다: `wrong`이 하나라도 있으면 `misconception`, 모두 `correct`면 `correct`, 일부만 `correct`면 `vague`, 모두 `absent`면 `missing`. 응답의 `concept_results`에는 사용자가 다룬 개념만 들어간다. 안 다룬 개념은 목록에서 빼고 `coverage`의 숫자로만 보여 준다("다루지 못한 개념 N개" = `total_concepts - covered_concepts`). DB(`lesson_reports.concept_results`)에는 전부 저장된다. `weak_concepts`는 다룬 개념 중 `correct`가 아닌 것에서만 고른다.
 - `concept_results[].asked`: AI 학생이 이 개념을 질문했는지(`lesson_questions.concept`와 이름 비교).
 - 이해도 채점 범위: 다룬 개념만 대상. AI 학생이 질문한 개념은 요소 전부, 질문하지 않은 개념은 사용자가 말한 요소(`correct`/`wrong`)만 센다. 예외로 질문이 막힌 개념은 다루지 않았어도 요소 전부를 센다. 점수 = `correct` ÷ 센 요소 × 100.
