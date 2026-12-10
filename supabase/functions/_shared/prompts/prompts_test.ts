@@ -337,3 +337,24 @@ Deno.test("report list keeps blocked concepts that count in the score", () => {
   ];
   assertEquals(coveredOnly(list).map((c) => c.concept), ["A"]);
 });
+
+Deno.test("judge prompt: quotes stay verbatim and meaning-flipping corrections are forbidden", async () => {
+  let system = "";
+  ai.chatJson = <T>(messages: { content: unknown }[]) => {
+    system = String(messages[0].content);
+    return Promise.resolve({ judgements: [] } as T);
+  };
+  await judgeElements(cards, [{ speaker: "teacher", text: "틀리는 선형 자료구조야" }]);
+  assertEquals(system.includes("선형↔비선형"), true);
+  assertEquals(system.includes("보정하지 않은 원래 글자 그대로"), true);
+});
+
+Deno.test("a verdict quoting a corrected sentence is still dropped (no fuzzy pass for 선형→비선형)", () => {
+  const r = validateJudgements(
+    [{ concept_id: "c1", element_id: "A", verdict: "correct", quote: "트리는 비선형 자료구조야" }],
+    cards,
+    ["틀리는 선형 자료구조야"],
+  );
+  assertEquals(r.judgements[0].verdict, "absent");
+  assertEquals(r.demoted, 1);
+});
