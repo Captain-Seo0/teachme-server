@@ -187,7 +187,7 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 2. 함수 안에서는 파일을 파싱하지 않는다(Edge Function CPU 제한). PDF는 OpenAI Files(`purpose=user_data`)로 올려 모델이 쪽별로 옮겨 적고, 이미지는 서명 URL로 넘긴다. 파일당 32MB까지, 쪽 범위가 없으면 앞 30쪽까지. 읽은 뒤 OpenAI 파일은 지운다.
 3. `note`에 쪽 범위가 있으면("105P ~ 118P", "3~5쪽", "p.10-20") 그 쪽만 남긴다. 범위에 맞는 쪽이 없으면 전체를 쓴다.
 4. 쪽을 넘지 않게 약 800자 단위로 나누고(자료당 최대 300개) 임베딩(`text-embedding-3-small`, 1536차원)과 함께 `material_chunks`에 저장한다. 재시도 시 기존 조각은 지운다.
-5. 수업의 모든 조각에서 핵심 개념(최대 12개)을 뽑아 `material_concepts`를 다시 만든다.
+5. 수업의 모든 조각에서 핵심 개념(최대 12개)을 뽑아 `material_concepts`를 다시 만든다. 개념마다 필수 요소 2~4개(교재 근거 문장 `source_text` + `page`)와 자주 하는 오개념 1~2개를 함께 만든다(`temperature` 0). 근거 문장이 교재 텍스트에 없는 요소는 버리고, 요소가 2개 미만인 개념은 제외한다.
 
 ### 에러
 
@@ -358,14 +358,23 @@ AI 학생이 먼저 말을 건다. 앱이 호출 시점을 정한다(카운트�
       { "concept": "삼투압과 혈장 농도 조절", "feedback": "‘삼투압과 혈장 농도 조절’ 과정에서 ...", "needs_review": true, "evidence": { "page": 3, "quote": "..." } }
     ],
     "concept_results": [
-      { "concept": "항상성", "status": "correct", "reason": "...", "evidence": { "page": 1, "quote": "..." } }
+      {
+        "concept": "항상성", "status": "vague", "reason": "...", "evidence": { "page": 1, "quote": "..." },
+        "elements": [
+          { "id": "A", "text": "내부 환경을 일정하게 유지한다", "verdict": "correct", "quote": "사용자가 실제로 한 말" },
+          { "id": "B", "text": "음성 피드백으로 조절한다", "verdict": "absent", "quote": "" }
+        ]
+      }
     ],
     "summary": "한 문장 총평"
   }
 }
 ```
 
-- `understanding`: 개념 판정으로 계산한다. 정확 1, 모호 0.5, 누락·오개념 0의 평균 × 100. 같은 수업은 다시 열어도 같은 값(REQ-44).
+- `understanding`: 개념 카드 요소 판정으로 계산한다. 전체 correct 요소 수 ÷ 전체 요소 수 × 100(반올림). 같은 수업은 다시 열어도 같은 값(REQ-44).
+- `concept_results[].elements`: 요소별 판정 `{id, text, verdict, quote}`. `verdict`는 `correct`(교재와 같은 뜻) / `wrong`(교재와 반대·모순) / `absent`(말하지 않음). `quote`는 사용자가 실제로 한 말이며, 발화에 없는 인용이면 서버가 `absent`로 강등한다. 기존 필드만 써도 그대로 동작한다.
+- `concept_results[].status`는 모델이 아니라 서버 규칙으로 정한다: `wrong`이 하나라도 있으면 `misconception`, 모두 `correct`면 `correct`, 일부만 `correct`면 `vague`, 모두 `absent`면 `missing`. `weak_concepts`는 `correct`가 아닌 개념에서만 고른다.
+- 카드가 없는 옛 개념은 `definition`을 요소 1개로 보고 같은 방식으로 판정한다.
 - 질문 타임라인(REQ-46): `questions`를 `seq` 순서대로 그리고 `result = blocked`를 빨간 칸으로 표시한다. 칸을 누르면 `my_answer`를 보여준다.
 - 설명을 하나도 안 하고 끝내면 AI 호출 없이 이해도 0으로 완료된다.
 
