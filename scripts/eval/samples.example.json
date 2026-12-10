@@ -1,0 +1,23 @@
+[
+  {
+    "id": "example-1",
+    "concept_cards": [
+      {
+        "id": "c1",
+        "name": "항상성",
+        "definition": "몸 안 환경을 일정하게 유지하는 성질",
+        "page": 1,
+        "elements": [
+          { "id": "A", "text": "몸 안 환경을 일정하게 유지한다", "source_text": "몸 안 환경을 일정하게 유지하는 성질", "page": 1 },
+          { "id": "B", "text": "음성 피드백으로 조절한다", "source_text": "음성 피드백으로 조절된다", "page": 1 }
+        ]
+      }
+    ],
+    "utterance": "항상성은 몸 안 환경을 일정하게 유지하는 거야. 변화가 생기면 그 변화를 더 키우는 방향으로 조절해.",
+    "human_labels": [
+      { "concept_id": "c1", "element_id": "A", "verdict": "correct" },
+      { "concept_id": "c1", "element_id": "B", "verdict": "wrong" }
+    ],
+    "human_score": 50
+  }
+]

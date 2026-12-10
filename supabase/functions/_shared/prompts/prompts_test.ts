@@ -3,7 +3,17 @@
 import { deepStrictEqual as assertEquals } from "node:assert";
 
 import { ai } from "../ai.ts";
-import { normalizeReport, understandingFrom } from "./report.ts";
+import { normalizeConcepts } from "./concepts.ts";
+import {
+  buildConceptResults,
+  type ConceptCard,
+  conceptStatus,
+  judgeElements,
+  normalizeReport,
+  understandingFrom,
+  validateJudgements,
+  type Verdict,
+} from "./report.ts";
 import { generateStudentNudge, generateStudentTurn, type StudentTurnInput } from "./student.ts";
 
 const base: StudentTurnInput = {
@@ -39,41 +49,138 @@ Deno.test("student turn: unknown action and empty understood line get safe value
   assertEquals((await generateStudentTurn(base)).line, "아하! 이해했어요");
 });
 
-Deno.test("understanding is computed from concept statuses", () => {
-  assertEquals(understandingFrom(["correct", "vague", "missing", "misconception"]), 38);
-  assertEquals(understandingFrom(["correct", "correct"]), 100);
+Deno.test("concept status follows the rule, not the model", () => {
+  assertEquals(conceptStatus(["correct", "wrong", "absent"]), "misconception");
+  assertEquals(conceptStatus(["correct", "correct"]), "correct");
+  assertEquals(conceptStatus(["correct", "absent"]), "vague");
+  assertEquals(conceptStatus(["absent", "absent"]), "missing");
+});
+
+Deno.test("understanding is the share of correct elements", () => {
+  const v = (s: string): Verdict[] => s.split("").map((c) => (c === "c" ? "correct" : c === "w" ? "wrong" : "absent"));
+  assertEquals(understandingFrom(v("ccccwaa")), 57); // 4 of 7
+  assertEquals(understandingFrom(v("cc")), 100);
   assertEquals(understandingFrom([]), null);
 });
 
-Deno.test("normalizeReport drops invalid items and fills every question", () => {
+const cards: ConceptCard[] = [
+  {
+    id: "c1",
+    name: "항상성",
+    definition: "몸 안 환경을 일정하게 유지하는 것",
+    page: 1,
+    elements: [
+      { id: "A", text: "내부 환경을 일정하게 유지한다", source_text: "일정하게 유지", page: 1 },
+      { id: "B", text: "음성 피드백으로 조절한다", source_text: "음성 피드백", page: 2 },
+    ],
+  },
+];
+
+Deno.test("a verdict without a matching quote is forced to absent", () => {
+  const talk = "항상성은 몸 안   환경을 일정하게 유지하는 거야";
+  const { judgements, demoted } = validateJudgements(
+    [
+      { concept_id: "c1", element_id: "A", verdict: "correct", quote: "몸 안 환경을 일정하게 유지하는 거야" }, // spaces differ only
+      { concept_id: "c1", element_id: "B", verdict: "wrong", quote: "양성 피드백으로 조절해" }, // never said
+    ],
+    cards,
+    talk,
+  );
+  assertEquals(judgements.map((j) => j.verdict), ["correct", "absent"]);
+  assertEquals(demoted, 1);
+  // empty quote and omitted elements are absent too
+  const empty = validateJudgements([{ concept_id: "c1", element_id: "A", verdict: "correct", quote: "" }], cards, talk);
+  assertEquals(empty.judgements.map((j) => j.verdict), ["absent", "absent"]);
+  assertEquals(empty.demoted, 1);
+});
+
+Deno.test("judgeElements applies the quote check to the model's answer", async () => {
+  stubChat({
+    judgements: [
+      { concept_id: "c1", element_id: "A", verdict: "correct", quote: "일정하게 유지하는 거야" },
+      { concept_id: "c1", element_id: "B", verdict: "correct", quote: "지어낸 말" },
+    ],
+  });
+  const r = await judgeElements(cards, "항상성은 몸 안 환경을 일정하게 유지하는 거야");
+  assertEquals(r.judgements.map((j) => j.verdict), ["correct", "absent"]);
+  assertEquals(r.demoted, 1);
+});
+
+Deno.test("concept results keep the old fields and add elements", () => {
+  const { conceptResults, understanding } = buildConceptResults(cards, [
+    { concept_id: "c1", element_id: "A", verdict: "correct", quote: "일정하게 유지" },
+    { concept_id: "c1", element_id: "B", verdict: "absent", quote: "" },
+  ]);
+  assertEquals(conceptResults[0].status, "vague");
+  assertEquals(conceptResults[0].evidence, { page: 2, quote: "음성 피드백" });
+  assertEquals(conceptResults[0].elements[0], { id: "A", text: "내부 환경을 일정하게 유지한다", verdict: "correct", quote: "일정하게 유지" });
+  assertEquals(understanding, 50);
+});
+
+Deno.test("an old concept without cards is judged by its definition as one element", async () => {
+  const old: ConceptCard[] = [{ id: "o1", name: "삼투", definition: "물이 농도 낮은 쪽에서 높은 쪽으로 이동", page: 3, elements: [] }];
+  stubChat({ judgements: [{ concept_id: "o1", element_id: "A", verdict: "correct", quote: "농도 낮은 쪽에서 높은 쪽" }] });
+  const r = await judgeElements(old, "물은 농도 낮은 쪽에서 높은 쪽으로 가");
+  assertEquals(r.judgements, [{ concept_id: "o1", element_id: "A", verdict: "correct", quote: "농도 낮은 쪽에서 높은 쪽" }]);
+  const built = buildConceptResults(old, r.judgements);
+  assertEquals(built.conceptResults[0].status, "correct");
+  assertEquals(built.understanding, 100);
+});
+
+Deno.test("concept cards drop elements not in the material and concepts left with fewer than 2", () => {
+  const material = "[p.1]\n항상성은 내부 환경을  일정하게 유지하는 것이다. 음성 피드백이 작동한다.";
+  const out = normalizeConcepts(
+    [
+      {
+        name: "항상성",
+        definition: "정의",
+        elements: [
+          { text: "a", source_text: "내부 환경을 일정하게 유지하는 것이다", page: 1 },
+          { text: "b", source_text: "음성 피드백이 작동한다", page: 1 },
+          { text: "c", source_text: "교재에 없는 문장", page: 1 },
+        ],
+        misconceptions: [{ text: "m1" }, { text: "m2" }, { text: "m3" }],
+      },
+      {
+        name: "ADH",
+        definition: "정의",
+        elements: [{ text: "a", source_text: "음성 피드백이 작동한다" }, { text: "b", source_text: "없는 문장" }],
+      },
+    ],
+    material,
+  );
+  assertEquals(out.map((c) => c.name), ["항상성"]);
+  assertEquals(out[0].elements.map((e) => e.id), ["A", "B"]);
+  assertEquals(out[0].misconceptions.length, 2);
+});
+
+Deno.test("normalizeReport keeps code-computed results and only lets non-correct concepts be weak", () => {
+  const conceptResults = buildConceptResults(cards, [
+    { concept_id: "c1", element_id: "A", verdict: "wrong", quote: "x" },
+    { concept_id: "c1", element_id: "B", verdict: "absent", quote: "" },
+  ]).conceptResults;
   const r = normalizeReport(
     {
       unit_title: " III. 항상성과 몸의 조절 ",
       understanding: 999,
-      concept_results: [
-        { concept: "항상성", status: "correct", reason: "ok", evidence_page: 2, evidence_quote: "인용" },
-        { concept: "ADH", status: "wrong-status" },
-        { concept: "음성 피드백", status: "vague" },
-      ],
       questions: [{ seq: 1, result: "solved", my_answer: "답" }, { seq: 9, result: "solved" }],
       weak_concepts: [
-        { concept: "a", feedback: "f1" },
-        { concept: "b", feedback: "f2", needs_review: false },
-        { concept: "c", feedback: "f3" },
-        { concept: "", feedback: "x" },
+        { concept: "항상성", feedback: "f1" },
+        { concept: "없는 개념", feedback: "f2" },
+        { concept: "항상성", feedback: "" },
       ],
     },
     [1, 2],
+    conceptResults,
+    0,
   );
   assertEquals(r.unitTitle, "III. 항상성과 몸의 조절");
-  assertEquals(r.conceptResults.map((c) => c.concept), ["항상성", "음성 피드백"]);
-  assertEquals(r.conceptResults[0].evidence, { page: 2, quote: "인용" });
-  assertEquals(r.understanding, 75); // computed (1 + 0.5) / 2, not the model's 999
+  assertEquals(r.understanding, 0); // computed, not the model's 999
   assertEquals(r.questions, [
     { seq: 1, result: "solved", myAnswer: "답" },
     { seq: 2, result: "blocked", myAnswer: "" },
   ]);
-  assertEquals(r.weakConcepts.map((w) => [w.concept, w.needsReview]), [["a", true], ["b", false]]);
+  assertEquals(r.weakConcepts.map((w) => w.concept), ["항상성"]);
 });
 
 Deno.test("normalizeReport clamps the model's understanding when there are no concepts", () => {

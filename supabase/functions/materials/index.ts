@@ -204,6 +204,8 @@ async function rebuildConcepts(
       definition: c.definition,
       source_text: c.source_text,
       page: c.page,
+      elements: c.elements,
+      misconceptions: c.misconceptions,
       sort_order: i,
     })),
   );

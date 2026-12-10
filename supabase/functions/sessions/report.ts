@@ -81,7 +81,7 @@ async function buildReport(admin: SupabaseClient, lesson: LessonRow & { ai_stude
         .limit(500),
       admin
         .from("material_concepts")
-        .select("name, definition, page")
+        .select("id, name, definition, page, source_text, elements")
         .eq("lesson_id", lesson.id)
         .order("sort_order"),
       admin
@@ -113,7 +113,14 @@ async function buildReport(admin: SupabaseClient, lesson: LessonRow & { ai_stude
     const result = await generateReport({
       student: lesson.ai_student,
       subjectName: lesson.subject_name,
-      concepts: concepts ?? [],
+      concepts: (concepts ?? []).map((c) => ({
+        id: c.id,
+        name: c.name,
+        definition: c.definition,
+        page: c.page,
+        source_text: c.source_text,
+        elements: Array.isArray(c.elements) ? c.elements : [],
+      })),
       material: chunks ?? [],
       questions: qs.map((q) => ({
         seq: q.seq,

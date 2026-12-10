@@ -243,6 +243,8 @@
 | `definition` | text | not null | 자료 기준 정의 |
 | `source_text` | text | null 허용 | 근거 문장 인용 |
 | `page` | integer | null 허용 | 근거 쪽 |
+| `elements` | jsonb | not null, default `[]` | 개념 카드의 필수 요소 2~4개 `[{id, text, source_text, page}]`. `source_text`는 교재에 실제로 있는 문장. 카드 도입 전 개념은 `[]`(리포트가 `definition`을 요소 1개로 본다) |
+| `misconceptions` | jsonb | not null, default `[]` | 자주 하는 오개념 1~2개 `[{text}]` |
 | `sort_order` | integer | not null, default 0 | 중요도 순서 |
 | `created_at` | timestamptz | not null, default `now()` | |
 
@@ -317,7 +319,7 @@ AI 분석 리포트(비동기 job, 수업당 1개).
 | `status` | `lesson_report_status` | not null, default `pending` | |
 | `understanding` | integer | 0~100, `done`이면 필수 | AI 학생 이해도 |
 | `unit_title` | text | null 허용 | 교재로 추정한 단원명 |
-| `concept_results` | jsonb | not null, default `[]` | `[{concept, status, reason, evidence}]`, status = correct/vague/missing/misconception |
+| `concept_results` | jsonb | not null, default `[]` | `[{concept, status, reason, evidence, elements}]`, status = correct/vague/missing/misconception(요소 판정에서 코드가 계산), `elements` = `[{id, text, verdict, quote}]`, verdict = correct/wrong/absent |
 | `weak_concepts` | jsonb | not null, default `[]` | 부족한 개념 카드 최대 2개 `[{concept, feedback, needs_review, evidence}]` |
 | `summary` | text | null 허용 | 한 문장 총평 |
 | `model` | text | null 허용 | 생성 모델 |
