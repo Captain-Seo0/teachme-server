@@ -337,3 +337,13 @@ Deno.test("report list keeps blocked concepts that count in the score", () => {
   ];
   assertEquals(coveredOnly(list).map((c) => c.concept), ["A"]);
 });
+
+Deno.test("student turn: understood carries the next question only while questions are left", async () => {
+  stubChat({ action: "understood", line: "아하!", next_question: " 그럼 음성 피드백은요? ", next_concept: "음성 피드백" });
+  assertEquals((await generateStudentTurn(base)).next, { line: "그럼 음성 피드백은요?", concept: "음성 피드백" });
+  assertEquals((await generateStudentTurn({ ...base, askedCount: 12 })).next, null);
+  stubChat({ action: "question", line: "왜요?", next_question: "무시돼야 함" });
+  assertEquals((await generateStudentTurn(base)).next, null);
+  stubChat({ action: "understood", line: "아하!" });
+  assertEquals((await generateStudentTurn(base)).next, null);
+});
