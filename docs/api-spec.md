@@ -271,7 +271,9 @@ NEIS 키는 서버 시크릿(`NEIS_API_KEY`)에만 있고 앱으로 내려가지
 
 ### `POST /sessions/turn`
 
-녹음 조각을 보낼 때 (`multipart/form-data`):
+**앱이 쓰는 방식** (`application/json`): 앱이 녹음을 `lesson-audio` 버킷의 `{user_id}/{lesson_id}/{start_sec 5자리}.{ext}`에 먼저 올리고 경로만 보낸다. `{ "lesson_id", "audio_path", "start_sec", "end_sec", "speech_start_ms"?, "speech_end_ms"? }`. 음성을 multipart로 함수에 직접 보내면 게이트웨이 방화벽(Cloudflare)이 403으로 막는 경우가 있어서다. `audio_path`가 이 수업 폴더 밖이면 `400 invalid_audio_path`, 파일이 없으면 `400 audio_not_found`. 무시된 조각의 파일은 서버가 지운다.
+
+녹음 조각을 함수로 직접 보낼 때 (`multipart/form-data`, 예전 방식):
 
 | 필드 | 타입 | 필수 | 설명 |
 | --- | --- | --- | --- |
