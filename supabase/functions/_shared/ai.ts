@@ -174,6 +174,39 @@ export function tokenSegment(text: string, logprobs: unknown): TranscribeSegment
 const EMBED_BATCH = 64;
 /** Keeps the transcript inside one response (max_tokens) when no page range is given. */
 const OCR_MAX_PAGES = 30;
+/**
+ * Reading is slow because the model writes the whole transcript token by token. Pages are split into groups
+ * read by parallel calls on the same uploaded file, so the wait is one group instead of the whole file.
+ */
+const OCR_PAGES_PER_CALL = 3;
+const OCR_MAX_PARALLEL = 8;
+
+const OCR_SYSTEM =
+  "You transcribe study material for a tutoring app. Copy every readable word exactly as written " +
+  "(Korean and English), keep headings and list items as separate lines, and describe tables row by row " +
+  "and diagrams in one short sentence. Do not summarize. Use the real page numbers of the file. " +
+  'Answer as JSON: {"total_pages":<number of pages in the whole file>,"pages":[{"page":1,"text":"..."}]}';
+
+type OcrResult = { total_pages?: number; pages?: { page?: number; text?: string }[] };
+
+/**
+ * Page count read from the PDF bytes without parsing (counts page objects). Null when the pages sit in
+ * compressed object streams; the first group's answer gives the count then.
+ */
+async function countPdfPages(file: Blob): Promise<number | null> {
+  if (file.size > 40 * 1024 * 1024) return null;
+  const text = new TextDecoder("latin1").decode(await file.arrayBuffer());
+  const n = text.match(/\/Type\s*\/Page(?![a-zA-Z])/g)?.length ?? 0;
+  return n > 0 ? n : null;
+}
+
+function pageGroups(from: number, to: number): { from: number; to: number }[] {
+  const total = to - from + 1;
+  const size = Math.max(OCR_PAGES_PER_CALL, Math.ceil(total / OCR_MAX_PARALLEL));
+  const groups: { from: number; to: number }[] = [];
+  for (let a = from; a <= to; a += size) groups.push({ from: a, to: Math.min(to, a + size - 1) });
+  return groups;
+}
 
 export const ai: AiProvider = {
   chatJson: (messages, options) => chatJson(messages, options),
@@ -237,27 +270,68 @@ export const ai: AiProvider = {
       filePart = { type: "image_url", image_url: { url: input.url } };
     }
 
-    const range = input.pageRange
-      ? ` Only pages ${input.pageRange.from} to ${input.pageRange.to} (skip all other pages).`
-      : ` If the file is long, stop after page ${OCR_MAX_PAGES}.`;
+    const readPages = async (from: number, to: number): Promise<OcrResult> => {
+      const ask = () =>
+        chatJson<OcrResult>(
+          [
+            { role: "system", content: OCR_SYSTEM },
+            {
+              role: "user",
+              content: [
+                filePart,
+                {
+                  type: "text",
+                  text: `Transcribe only pages ${from} to ${to} of this material, page by page (skip all other pages). ` +
+                    "If some of these pages do not exist, leave them out.",
+                },
+              ],
+            },
+          ],
+          { temperature: 0, maxTokens: 16_000, timeoutMs: 120_000 },
+        );
+      try {
+        return await ask();
+      } catch {
+        return await ask(); // one retry: a single slow or failed group should not fail the whole file
+      }
+    };
+    const keep = (r: OcrResult, from: number, to: number) =>
+      (r.pages ?? [])
+        .map((p, i) => ({ page: Number(p.page) || from + i, text: String(p.text ?? "").trim() }))
+        .filter((p) => p.text.length > 0 && p.page >= from && p.page <= to);
+
     try {
-      const result = await chatJson<{ pages?: { page?: number; text?: string }[] }>(
-        [
-          {
-            role: "system",
-            content:
-              "You transcribe study material for a tutoring app. Copy every readable word exactly as written " +
-              "(Korean and English), keep headings and list items as separate lines, and describe tables row by row " +
-              "and diagrams in one short sentence. Do not summarize. Use the real page numbers of the file. " +
-              'Answer as JSON: {"pages":[{"page":1,"text":"..."}]}',
-          },
-          { role: "user", content: [filePart, { type: "text", text: `Transcribe this material page by page.${range}` }] },
-        ],
-        { temperature: 0, maxTokens: 16_000, timeoutMs: 120_000 },
-      );
-      return (result.pages ?? [])
-        .map((p, i) => ({ page: Number(p.page) || i + 1, text: String(p.text ?? "").trim() }))
-        .filter((p) => p.text.length > 0);
+      // Images are one page: a single call, as before.
+      if (input.mimeType !== "application/pdf") {
+        const r = await readPages(1, 1);
+        return (r.pages ?? [])
+          .map((p, i) => ({ page: Number(p.page) || i + 1, text: String(p.text ?? "").trim() }))
+          .filter((p) => p.text.length > 0);
+      }
+
+      const from = input.pageRange?.from ?? 1;
+      let to = input.pageRange?.to ?? null;
+      const pages: OcrPage[] = [];
+      if (to === null) {
+        const counted = await countPdfPages(input.file).catch(() => null);
+        if (counted) {
+          to = Math.min(counted, from + OCR_MAX_PAGES - 1);
+        } else {
+          // Unknown length: read the first group, which also tells the page count, then the rest in parallel.
+          const firstTo = from + OCR_PAGES_PER_CALL - 1;
+          const first = await readPages(from, firstTo);
+          pages.push(...keep(first, from, firstTo));
+          const total = Number(first.total_pages) || 0;
+          to = Math.min(Math.max(total, firstTo), from + OCR_MAX_PAGES - 1);
+          if (to <= firstTo) return pages;
+          const rest = pageGroups(firstTo + 1, to);
+          const results = await Promise.all(rest.map((g) => readPages(g.from, g.to).then((r) => keep(r, g.from, g.to))));
+          return [...pages, ...results.flat()].sort((x, y) => x.page - y.page);
+        }
+      }
+      const groups = pageGroups(from, Math.max(from, to));
+      const results = await Promise.all(groups.map((g) => readPages(g.from, g.to).then((r) => keep(r, g.from, g.to))));
+      return results.flat().sort((x, y) => x.page - y.page);
     } finally {
       if (uploadedId) {
         // Best effort: the file is not needed after reading.

@@ -1,7 +1,7 @@
 // sessions: 가르치기 라이브 + AI 분석 리포트.
 //
 // POST /sessions/start   { lesson_id }                          → lesson goes live
-// POST /sessions/turn    multipart(audio, lesson_id, start_sec, end_sec) | JSON { lesson_id, text, start_sec, end_sec }
+// POST /sessions/turn    JSON { lesson_id, audio_path, start_sec, end_sec } (app uploads to lesson-audio first) | multipart(audio, ...) | JSON { lesson_id, text, ... }
 //                                                              → AI student reaction
 // POST /sessions/hint    { lesson_id, question_id? }            → hint text
 // POST /sessions/nudge   { lesson_id, reason: opening|silence } → the student speaks first

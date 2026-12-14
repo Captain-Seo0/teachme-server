@@ -17,6 +17,8 @@ import {
 } from "./context.ts";
 import { buildSttPrompt, cleanTranscript, shouldSkipAudio } from "./speech.ts";
 
+declare const EdgeRuntime: { waitUntil(promise: Promise<unknown>): void } | undefined;
+
 const AUDIO_BUCKET = "lesson-audio";
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 /** Shorter explanations are recorded but the student only listens. */
@@ -33,10 +35,24 @@ const AUDIO_EXT: Record<string, string> = {
   "audio/webm": "webm",
 };
 
+const EXT_MIME: Record<string, string> = {
+  m4a: "audio/m4a",
+  aac: "audio/aac",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  webm: "audio/webm",
+};
+
 type Input = {
   lessonId: string;
   text: string;
   audio: File | null;
+  /**
+   * The app uploaded the recording to the lesson-audio bucket itself and sends only its path.
+   * Large multipart bodies are sometimes blocked by the gateway firewall (403 from Cloudflare),
+   * so this JSON form is the one the app uses.
+   */
+  audioPath: string | null;
   startSec: number;
   endSec: number;
   /** Voice range inside the audio file (ms), measured by the app. Null when unknown. */
@@ -71,6 +87,7 @@ async function readInput(req: Request): Promise<Input> {
       lessonId: requireLessonId(form.get("lesson_id")),
       text: String(form.get("text") ?? ""),
       audio: audio instanceof File && audio.size > 0 ? audio : null,
+      audioPath: null,
       startSec,
       endSec: Math.max(startSec, toSec(form.get("end_sec"))),
       speech: readSpeech(form.get("speech_start_ms"), form.get("speech_end_ms")),
@@ -88,9 +105,10 @@ async function readInput(req: Request): Promise<Input> {
     lessonId: requireLessonId(body.lesson_id),
     text: typeof body.text === "string" ? body.text : "",
     audio: null,
+    audioPath: typeof body.audio_path === "string" && body.audio_path ? body.audio_path : null,
     startSec,
     endSec: Math.max(startSec, toSec(body.end_sec)),
-    speech: null,
+    speech: readSpeech(body.speech_start_ms, body.speech_end_ms),
   };
 }
 
@@ -108,22 +126,51 @@ export async function handleTurn(req: Request): Promise<Response> {
   const { lesson, admin } = await loadLesson(req, input.lessonId);
   if (lesson.status !== "live") throw new AppError(409, "lesson_not_live", "The lesson is not in progress");
 
+  // ---- audio already uploaded by the app: read it back from storage ----
+  let audio = input.audio;
+  let uploadedPath: string | null = null;
+  if (!audio && input.audioPath) {
+    const prefix = `${lesson.user_id}/${lesson.id}/`;
+    if (!input.audioPath.startsWith(prefix) || input.audioPath.includes("..")) {
+      throw new AppError(400, "invalid_audio_path", "audio_path must be inside this lesson's folder");
+    }
+    const { data, error } = await admin.storage.from(AUDIO_BUCKET).download(input.audioPath);
+    if (error || !data) throw new AppError(400, "audio_not_found", "The uploaded audio was not found");
+    const ext = input.audioPath.split(".").pop()?.toLowerCase() ?? "m4a";
+    const type = data.type && AUDIO_EXT[data.type.split(";")[0]] ? data.type : (EXT_MIME[ext] ?? "audio/m4a");
+    audio = new File([data], `speech.${ext}`, { type });
+    uploadedPath = input.audioPath;
+  }
+  /** Ignored chunks keep no file: remove the app's upload in the background. */
+  const ignore = () => {
+    if (uploadedPath) {
+      const job = admin.storage.from(AUDIO_BUCKET).remove([uploadedPath]).then(({ error }) => {
+        if (error) console.warn("sessions: could not remove ignored audio", error.message);
+      });
+      if (typeof EdgeRuntime !== "undefined") EdgeRuntime.waitUntil(job);
+    }
+    return ignoredResponse();
+  };
+
   // ---- speech → text (and keep the audio for shorts) ----
   let text = input.text.trim();
   let audioPath: string | null = null;
-  if (input.audio) {
-    if (input.audio.size > MAX_AUDIO_BYTES) throw new AppError(413, "audio_too_large", "Audio must be 25MB or less");
-    const mime = (input.audio.type || "audio/m4a").split(";")[0];
+  if (audio) {
+    if (audio.size > MAX_AUDIO_BYTES) {
+      ignore();
+      throw new AppError(413, "audio_too_large", "Audio must be 25MB or less");
+    }
+    const mime = (audio.type || "audio/m4a").split(";")[0];
     const ext = AUDIO_EXT[mime] ?? "m4a";
     // Too short / too small to hold speech: no STT, no upload, nothing saved.
-    if (shouldSkipAudio({ sizeBytes: input.audio.size, startSec: input.startSec, endSec: input.endSec })) {
-      console.info("sessions: audio skipped (too short)", { bytes: input.audio.size, sec: input.endSec - input.startSec });
-      return ignoredResponse();
+    if (shouldSkipAudio({ sizeBytes: audio.size, startSec: input.startSec, endSec: input.endSec })) {
+      console.info("sessions: audio skipped (too short)", { bytes: audio.size, sec: input.endSec - input.startSec });
+      return ignore();
     }
 
     const path = `${lesson.user_id}/${lesson.id}/${String(input.startSec).padStart(5, "0")}.${ext}`;
     const prompt = buildSttPrompt(lesson.subject_name, await conceptNames(admin, lesson.id));
-    const stt = await ai.transcribe(input.audio, { fileName: `speech.${ext}`, prompt });
+    const stt = await ai.transcribe(audio, { fileName: `speech.${ext}`, prompt });
     const cleaned = cleanTranscript(stt, prompt);
     if (cleaned.dropped) {
       // Metrics only, never the text itself (it is the user's speech).
@@ -135,16 +182,20 @@ export async function handleTurn(req: Request): Promise<Response> {
           compression: s.compressionRatio,
         })),
       });
-      return ignoredResponse();
+      return ignore();
     }
     text = cleaned.text;
 
-    // Upload only for real speech, so ignored chunks leave no orphan file.
-    const upload = await admin.storage.from(AUDIO_BUCKET).upload(path, input.audio, { contentType: mime, upsert: true });
-    if (upload.error) console.warn("sessions: audio upload failed", upload.error.message);
-    else audioPath = path;
+    if (uploadedPath) {
+      audioPath = uploadedPath;
+    } else {
+      // Upload only for real speech, so ignored chunks leave no orphan file.
+      const upload = await admin.storage.from(AUDIO_BUCKET).upload(path, audio, { contentType: mime, upsert: true });
+      if (upload.error) console.warn("sessions: audio upload failed", upload.error.message);
+      else audioPath = path;
+    }
   }
-  if (!text) return ignoredResponse();
+  if (!text) return ignore();
 
   // ---- this explanation answers the latest pending question, if any ----
   const { data: pending } = await admin

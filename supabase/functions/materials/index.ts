@@ -181,9 +181,13 @@ async function processLesson(
   todo: MaterialRow[],
   req: Request,
 ): Promise<void> {
-  for (const material of todo) {
+  // All materials at once (at most 5): the slow part is waiting on the model, so the total time is
+  // the slowest file instead of the sum of all files.
+  const hits = new Map<string, CacheHit>(); // new material id → where its chunks were copied from
+  await Promise.all(todo.map(async (material) => {
     try {
-      await processMaterial(admin, material);
+      const hit = await processMaterial(admin, material);
+      if (hit) hits.set(material.id, hit);
       await admin.from("lesson_materials").update({ processing_status: "done" }).eq("id", material.id);
     } catch (err) {
       const message = err instanceof AppError ? err.message : "Processing failed";
@@ -193,15 +197,114 @@ async function processLesson(
         .update({ processing_status: "failed", processing_error: message.slice(0, 300) })
         .eq("id", material.id);
     }
+  }));
+
+  // Every material was read before (same file, same note): reuse that lesson's concepts too, no model call.
+  if (hits.size === todo.length && (await copyConcepts(admin, lessonId, userId, hits))) {
+    console.info(`materials: lesson ${lessonId} reused cached chunks and concepts`);
+    return;
   }
 
   // Concepts are per lesson (all materials together) and slow, so they run as their own request.
   await requestConceptsStep(lessonId, req);
 }
 
-async function processMaterial(admin: SupabaseClient, material: MaterialRow): Promise<void> {
+type CacheHit = { materialId: string; lessonId: string };
+
+/** SHA-256 of the file. Native digest, so it costs almost no Edge Function CPU. */
+async function fileHash(file: Blob): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Same file bytes, same note (the note can hold a page range) and already done: copy its chunks with their
+ * embeddings instead of reading the file again. Any account: whoever uploads the exact same bytes already has
+ * the file, so the text read from it reveals nothing new (lets a freshly signed-up demo account start fast).
+ */
+async function copyCachedChunks(admin: SupabaseClient, material: MaterialRow, hash: string): Promise<CacheHit | null> {
+  let query = admin
+    .from("lesson_materials")
+    .select("id, lesson_id")
+    .eq("content_hash", hash)
+    .eq("processing_status", "done")
+    .neq("id", material.id)
+    .order("created_at", { ascending: false })
+    .limit(1);
+  query = material.note ? query.eq("note", material.note) : query.is("note", null);
+  const { data: source } = await query.maybeSingle();
+  if (!source) return null;
+
+  const { data: chunks, error } = await admin
+    .from("material_chunks")
+    .select("page, chunk_index, content, embedding")
+    .eq("material_id", source.id)
+    .order("chunk_index");
+  if (error || !chunks || chunks.length === 0) return null;
+
+  await admin.from("material_chunks").delete().eq("material_id", material.id);
+  const rows = chunks.map((c) => ({ ...c, material_id: material.id, lesson_id: material.lesson_id, user_id: material.user_id }));
+  for (let i = 0; i < rows.length; i += 100) {
+    const { error: insertError } = await admin.from("material_chunks").insert(rows.slice(i, i + 100));
+    if (insertError) throw insertError;
+  }
+  return { materialId: source.id, lessonId: source.lesson_id };
+}
+
+/** Copies the concepts of the cached lesson when all materials came from that one lesson and it has the same count. */
+async function copyConcepts(
+  admin: SupabaseClient,
+  lessonId: string,
+  userId: string,
+  hits: Map<string, CacheHit>,
+): Promise<boolean> {
+  const sources = new Set([...hits.values()].map((h) => h.lessonId));
+  if (sources.size !== 1) return false;
+  const [sourceLesson] = sources;
+  const [{ count: newCount }, { count: oldCount }] = await Promise.all([
+    admin.from("lesson_materials").select("id", { count: "exact", head: true }).eq("lesson_id", lessonId),
+    admin.from("lesson_materials").select("id", { count: "exact", head: true }).eq("lesson_id", sourceLesson),
+  ]);
+  if (!newCount || newCount !== oldCount || newCount !== hits.size) return false;
+
+  const { data: concepts } = await admin
+    .from("material_concepts")
+    .select("material_id, name, definition, source_text, page, elements, misconceptions, sort_order")
+    .eq("lesson_id", sourceLesson)
+    .order("sort_order");
+  if (!concepts || concepts.length === 0) return false;
+
+  const byOld = new Map([...hits.entries()].map(([newId, h]) => [h.materialId, newId]));
+  await admin.from("material_concepts").delete().eq("lesson_id", lessonId);
+  const { error } = await admin.from("material_concepts").insert(
+    concepts.map((c) => ({
+      ...c,
+      material_id: c.material_id ? (byOld.get(c.material_id) ?? null) : null,
+      lesson_id: lessonId,
+      user_id: userId,
+    })),
+  );
+  if (error) {
+    console.warn(`materials: copying cached concepts failed: ${error.message}`);
+    return false;
+  }
+  return true;
+}
+
+/** Returns where the chunks were copied from when the same file was read before (cache hit), else null. */
+async function processMaterial(admin: SupabaseClient, material: MaterialRow): Promise<CacheHit | null> {
   const { data: file, error } = await admin.storage.from(BUCKET).download(material.file_path);
   if (error || !file) throw new AppError(502, "download_failed", "Could not read the uploaded file");
+
+  const hash = await fileHash(file).catch(() => null);
+  if (hash) {
+    await admin.from("lesson_materials").update({ content_hash: hash }).eq("id", material.id);
+    const hit = await copyCachedChunks(admin, material, hash).catch((err) => {
+      console.warn(`materials: cache lookup for ${material.id} failed`, err);
+      return null;
+    });
+    if (hit) return hit;
+  }
   if (file.size > MAX_READ_BYTES) {
     throw new AppError(413, "file_too_large", "Files over 32MB cannot be read. Split the PDF or set a page range");
   }
@@ -218,10 +321,11 @@ async function processMaterial(admin: SupabaseClient, material: MaterialRow): Pr
   const chunks = chunkPages(filterPages(pages, range));
   if (chunks.length === 0) throw new AppError(422, "no_text", "No readable text in this file");
 
-  const embeddings = await ai.embed(chunks.map((c) => c.content));
-
-  // Retry-safe: replace whatever an earlier failed attempt left behind.
-  await admin.from("material_chunks").delete().eq("material_id", material.id);
+  // Retry-safe: replace whatever an earlier failed attempt left behind (runs while the embeddings are made).
+  const [embeddings] = await Promise.all([
+    ai.embed(chunks.map((c) => c.content)),
+    admin.from("material_chunks").delete().eq("material_id", material.id),
+  ]);
   const rows = chunks.map((c, i) => ({
     material_id: material.id,
     lesson_id: material.lesson_id,
@@ -235,6 +339,7 @@ async function processMaterial(admin: SupabaseClient, material: MaterialRow): Pr
     const { error: insertError } = await admin.from("material_chunks").insert(rows.slice(i, i + 100));
     if (insertError) throw insertError;
   }
+  return null;
 }
 
 async function rebuildConcepts(
